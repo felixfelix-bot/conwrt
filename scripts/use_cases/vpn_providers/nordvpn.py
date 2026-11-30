@@ -23,6 +23,7 @@ wireguard_udp, per-server WG public key in technologies metadata).
 from __future__ import annotations
 
 import base64
+import re
 from pathlib import Path
 from typing import Any
 
@@ -428,6 +429,10 @@ SERVER_IP="{endpoint_ip}"
 {wg_cleanup_sh()}
 
 uci -q delete openvpn.nordvpn
+# #310: commit the deletion — without it the delete lives only in UCI's
+# pending state and the enabled OpenVPN section returns at reboot to run
+# alongside WireGuard (route/DNS interference).
+uci commit openvpn
 /etc/init.d/openvpn stop >/dev/null 2>&1 || true
 
 # WireGuard tunnel (NordLynx)
@@ -444,7 +449,12 @@ uci -q delete network.nordvpn_server_route
     ops.extend(build_firewall_ops(kill_switch=kill_switch, allow_management=allow_management))
     ops.extend(build_dns_ops(NORDVPN_DNS))
     if ap_ssid:
-        ops.extend(_build_vpn_ap_ops(ap_ssid, ap_key))
+        # #308: the AP-side management rule honors allow_management too —
+        # omitting only the main zone's rule left vpn_ap_mgmt accepting
+        # 22/80/443 from every VPN-AP client.
+        ops.extend(_build_vpn_ap_ops(ap_ssid, ap_key, allow_management))
+    else:
+        ops.extend(_vpn_ap_teardown_ops())  # #311: cleared ⇒ torn down
     ops.extend(build_verify_ops(kill_switch=kill_switch))
     return ops
 
@@ -460,7 +470,7 @@ def _sq(value: str) -> str:
     return "'" + value.replace("'", "'\\''") + "'"
 
 
-def _build_vpn_ap_ops(ap_ssid: str, ap_key: str) -> list[Op]:
+def _build_vpn_ap_ops(ap_ssid: str, ap_key: str, allow_management: bool = True) -> list[Op]:
     """2.4GHz AP whose WiFi clients exit through the VPN tunnel.
 
     Hardware-verified design (2026-10-08, x1860 + Android client):
@@ -478,6 +488,17 @@ def _build_vpn_ap_ops(ap_ssid: str, ap_key: str) -> list[Op]:
     - dnsmasq only registers dhcp ranges for interfaces that are up when it
       (re)starts, so wait for vpnlan ifup and restart dnsmasq once more.
     """
+    # #308: generated only when allow_management — see the script body.
+    mgmt_rule = (
+        "\n".join([
+            "    uci set firewall.vpn_ap_mgmt=rule",
+            "    uci set firewall.vpn_ap_mgmt.name='Allow-VPNAP-Management'",
+            "    uci set firewall.vpn_ap_mgmt.src='vpnap'",
+            "    uci set firewall.vpn_ap_mgmt.proto='tcp'",
+            "    uci set firewall.vpn_ap_mgmt.dest_port='22 80 443'",
+            "    uci set firewall.vpn_ap_mgmt.target='ACCEPT'",
+        ]) + "\n"
+    ) if allow_management else ""
     ap_script = f"""# --- VPN-exit AP ({_sq(ap_ssid)} on 2.4GHz) ---
 VPN_AP_RADIO=""
 for radio in $(uci show wireless 2>/dev/null | grep "=wifi-device" | cut -d. -f2 | cut -d= -f1); do
@@ -547,13 +568,12 @@ else
     uci set firewall.vpn_ap_dns.dest_port='53'
     uci set firewall.vpn_ap_dns.target='ACCEPT'
 
-    uci set firewall.vpn_ap_mgmt=rule
-    uci set firewall.vpn_ap_mgmt.name='Allow-VPNAP-Management'
-    uci set firewall.vpn_ap_mgmt.src='vpnap'
-    uci set firewall.vpn_ap_mgmt.proto='tcp'
-    uci set firewall.vpn_ap_mgmt.dest_port='22 80 443'
-    uci set firewall.vpn_ap_mgmt.target='ACCEPT'
-
+    # #308: stale rule from a previous config is always removed; the
+    # management ACCEPT is only generated when allow_management is true
+    # (build-time omission — a VPN-AP client must not reach 22/80/443
+    # when the control is advertised as disabled).
+    uci -q delete firewall.vpn_ap_mgmt
+{mgmt_rule}
     uci -q del_list firewall.vpn_zone.network='vpnlan'
 
     uci commit network
@@ -582,6 +602,30 @@ fi
         ShellCommand(command=transport_sh(ap_script, "/tmp/vpn_ap_setup.sh")),
     ]
 
+
+
+def _vpn_ap_teardown_ops() -> list[Op]:
+    """#311: clearing ap_ssid must TEAR DOWN the VPN AP, not merely skip
+    its setup — on an in-place reconfiguration the supposedly disabled
+    SSID stayed active (still bridged, still serving clients) until
+    manually removed. Idempotent deletes + commits for every section the
+    AP path creates."""
+    sh = """# --- VPN-AP teardown (ap_ssid cleared) ---
+uci -q delete wireless.wifinet_vpn_ap
+uci -q delete network.vpnlan_dev
+uci -q delete network.vpnlan
+uci -q delete dhcp.vpnlan
+uci -q delete firewall.vpn_ap_dns
+uci -q delete firewall.vpn_ap_mgmt
+uci -q delete firewall.vpnap_zone
+uci -q del_list firewall.vpn_zone.network='vpnlan'
+uci commit wireless
+uci commit network
+uci commit dhcp
+uci commit firewall
+wifi reload >/dev/null 2>&1 || true
+"""
+    return [ShellCommand(command=sh)]
 
 def _build_nordvpn_openvpn_ops(params: dict[str, Any]) -> list[Op]:
     """NordVPN via OpenVPN (tun0) — service-credential auth, template-faithful.
@@ -678,7 +722,12 @@ uci -q add_list firewall.vpn_zone.network='tun0'
                                   allow_management=allow_management))
     ops.extend(build_dns_ops(NORDVPN_DNS))
     if ap_ssid:
-        ops.extend(_build_vpn_ap_ops(ap_ssid, ap_key))
+        # #308: the AP-side management rule honors allow_management too —
+        # omitting only the main zone's rule left vpn_ap_mgmt accepting
+        # 22/80/443 from every VPN-AP client.
+        ops.extend(_build_vpn_ap_ops(ap_ssid, ap_key, allow_management))
+    else:
+        ops.extend(_vpn_ap_teardown_ops())  # #311: cleared ⇒ torn down
     ops.extend(build_verify_ops(iface="tun0", kill_switch=kill_switch, kind="openvpn"))
     return ops
 
@@ -804,12 +853,6 @@ def _build_ikev2_ops(params: dict[str, Any]) -> list[Op]:
       way.
     """
     access_token = params.get("access_token", "")
-    if not access_token:
-        return [Comment(
-            text="vpn-nordvpn-ikev2: NOT CONFIGURED — set access_token in "
-                 "config.toml [use_cases.vpn-nordvpn-ikev2] (EAP credentials "
-                 "are derived from it at build time)",
-        )]
     server = params.get("server") or "DE"
     hw_accel = params.get("hw_accel", True)
     kill_switch = params.get("kill_switch", True)
@@ -817,9 +860,56 @@ def _build_ikev2_ops(params: dict[str, Any]) -> list[Op]:
     ap_ssid = params.get("ap_ssid", "")
     ap_key = params.get("ap_key", "")
 
-    basic = base64.b64encode(f"token:{access_token}".encode()).decode()
-    creds = _fetch_credentials(basic)
-    srv = _resolve_server(server, access_token, "ikev2")
+    # Statics-direct mode (the 2.x planner's purity contract, added with
+    # the Rust port): resolved credentials + server ride the params —
+    # the golden path and the I/O-free planner both use this. The
+    # access_token path stays for the 1.x host flow (network at build
+    # time). plan.rs VpnNordvpnIke2Profile::validate mirrors the gates.
+    su = str(params.get("username", ""))
+    sp = str(params.get("password", ""))
+    sst = str(params.get("station", ""))
+    shn = str(params.get("hostname", ""))
+    if su or sp or sst or shn:
+        if not (su and sp and sst):
+            raise ValueError(
+                "vpn-nordvpn-ikev2 statics mode requires username, password, "
+                "and station together (partial statics are a config error)"
+            )
+        creds = {"username": su, "password": sp}
+        srv = {"station": sst, "hostname": shn or sst}
+    elif access_token:
+        basic = base64.b64encode(f"token:{access_token}".encode()).decode()
+        creds = _fetch_credentials(basic)
+        srv = _resolve_server(server, access_token, "ikev2")
+    else:
+        return [Comment(
+            text="vpn-nordvpn-ikev2: NOT CONFIGURED — set access_token in "
+                 "config.toml [use_cases.vpn-nordvpn-ikev2] (EAP credentials "
+                 "are derived from it at build time), or pass resolved "
+                 "statics (username + password + station)",
+        )]
+
+    # The credentials land inside DOUBLE-QUOTED swanctl values (eap_id =
+    # "…", secret = "…") inside the quoted heredoc — the heredoc guards
+    # shell, but a `"` or control char breaks swanctl config parsing;
+    # the station lands bare as remote_addrs (dotted quad); the hostname
+    # rides a double-quoted echo. Gate all four (surfshark #604 class).
+    _IKE2_SECRET_RE = re.compile(r"^[^\"\x00-\x1f]+$")
+    for _field, _value in (("username", creds["username"]),
+                            ("password", creds["password"])):
+        if not _IKE2_SECRET_RE.fullmatch(_value):
+            raise ValueError(
+                f"vpn-nordvpn-ikev2 {_field} must not contain double quotes "
+                f"or control characters (it lands inside a swanctl value)"
+            )
+    if not re.fullmatch(r"[0-9.]+", srv["station"]):
+        raise ValueError(
+            f"vpn-nordvpn-ikev2 station must be an IPv4 address, got {srv['station']!r}"
+        )
+    if not re.fullmatch(r"[A-Za-z0-9.-]+", srv["hostname"]):
+        raise ValueError(
+            f"vpn-nordvpn-ikev2 hostname must be a plain hostname, got {srv['hostname']!r}"
+        )
 
     hw_block = (
         "modprobe crypto_hw_eip93 2>/dev/null || true\n"
@@ -906,7 +996,12 @@ echo "NordVPN IKEv2 staged: server {srv['hostname']} ({srv['station']}), hw_acce
     )))
     ops.extend(build_dns_ops(NORDVPN_DNS))
     if ap_ssid:
-        ops.extend(_build_vpn_ap_ops(ap_ssid, ap_key))
+        # #308: the AP-side management rule honors allow_management too —
+        # omitting only the main zone's rule left vpn_ap_mgmt accepting
+        # 22/80/443 from every VPN-AP client.
+        ops.extend(_build_vpn_ap_ops(ap_ssid, ap_key, allow_management))
+    else:
+        ops.extend(_vpn_ap_teardown_ops())  # #311: cleared ⇒ torn down
     return ops
 
 
@@ -929,6 +1024,14 @@ register(UseCase(
     params={
         "access_token": ParamDef(type=str, required=False, allow_empty=True,
                                  description="NordVPN access token (Nord Account dashboard)"),
+        "username": ParamDef(type=str, required=False, allow_empty=True,
+                             description="IKEv2 statics mode: service username (resolved from access_token at build time; 2.x purity path)"),
+        "password": ParamDef(type=str, required=False, allow_empty=True,
+                             description="IKEv2 statics mode: service password"),
+        "station": ParamDef(type=str, required=False, allow_empty=True,
+                            description="IKEv2 statics mode: server IPv4 (remote_addrs)"),
+        "hostname": ParamDef(type=str, required=False, allow_empty=True,
+                             description="IKEv2 statics mode: server hostname (display only)"),
         "server": ParamDef(type=str, default="DE",
                            description="Country selection: 'DE', 'germany', or a country id (hostname/IP pins are refused)"),
         "hw_accel": ParamDef(type=bool, default=True,

@@ -28,18 +28,19 @@ _CONWRT_DIR = str(Path(__file__).resolve().parent.parent)  # scripts/ — siblin
 if _CONWRT_DIR not in sys.path:
     sys.path.insert(0, _CONWRT_DIR)
 
-from conwrt._version import __version__ as __version__  # noqa: E402
+from conwrt._version import __version__ as __version__
 
-from ssh_utils import check_ssh as check_ssh  # noqa: E402
-from conwrt.cli import _build_parser  # noqa: E402
+from ssh_utils import check_ssh as check_ssh
+from conwrt.cli import _build_parser
 
 
 def main() -> int:
     if len(sys.argv) > 1 and sys.argv[1] not in (
         "flash", "list", "list-use-cases", "setup-mgmt-wifi", "backup",
         "auto", "setup-nor-recovery", "configure", "profile", "fingerprint", "reset",
-        "probe", "flow", "lan-migrate", "bench-doctor", "recovery-probe", "boot-watch",
-        "esim",
+        "probe", "flow", "lan-migrate", "bench-doctor", "recovery-probe", "boot-watch", "listen",
+        "sim", "esim", "adopt", "v6door", "discover", "initramfs-bake", "felix-preflight",
+        "overlay", "esim-bundle",
         "-h", "--help", "--version", "-V",
     ):
         sys.argv.insert(1, "flash")
@@ -57,7 +58,12 @@ def main() -> int:
         _build_parser().print_help(sys.stderr)
         return 1
 
-    # eSIM subcommand
+    # SIM-mode renderer/validator (no device access, no secrets in output by default)
+    if command == "sim":
+        from conwrt import sim_modes
+        return sim_modes.cmd_sim(args)
+
+    # eSIM subcommand (deprecated MBIM provisioning path; see docs/NR7101-SIM-MODES.md)
     if command == "esim":
         esim_cmd = getattr(args, "esim_command", None)
         ip = getattr(args, "ip", None) or "192.168.1.10"
@@ -102,6 +108,14 @@ def main() -> int:
         "bench-doctor": ("bench_doctor", "cmd_bench_doctor"),
         "recovery-probe": ("conwrt.cmd_recovery_probe", "cmd_recovery_probe"),
         "boot-watch": ("conwrt.cmd_boot_watch", "cmd_boot_watch"),
+        "listen": ("conwrt.bootlisten", "cmd_listen"),
+        "discover": ("conwrt.discover", "cmd_discover"),
+        "initramfs-bake": ("conwrt.initramfs_bake", "cmd_initramfs_bake"),
+        "felix-preflight": ("conwrt.felix_preflight", "cmd_felix_preflight"),
+        "adopt": ("conwrt.adopt", "cmd_adopt"),
+        "v6door": ("conwrt.v6door", "cmd_v6door"),
+        "overlay": ("conwrt.cmd_overlay", "cmd_overlay"),
+        "esim-bundle": ("conwrt.cmd_esim_bundle", "cmd_esim_bundle"),
         }
 
     entry = _COMMAND_MAP.get(command)
