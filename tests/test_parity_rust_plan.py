@@ -64,8 +64,18 @@ _DROP_WORDS = {"2>/dev/null"}
 # deliberate Rust-side extension; 1.x Python bakes packages into the
 # image, so its configure render carries no install lines. Same
 # exclusion as crates/conwrt-core/src/parity.rs::command_lines and
-# tests/use_case_goldens.rs.
-_DROP_LINE_PREFIXES = ("opkg install ", "if command -v apk ", "&& apk add ")
+# tests/use_case_goldens.rs. The `if ! (opkg list-installed` shape is the
+# same preamble wrapped in an idempotence guard (ssl's libustream).
+_DROP_LINE_PREFIXES = (
+    "opkg install ",
+    "if command -v apk ",
+    "&& apk add ",
+    "if ! (opkg list-installed ",
+    'if [ -n "$(opkg list-installed ',
+    # 1.x mptcp-bonding renders its EnsurePackage as a single best-effort
+    # line — same semantic as the 2.x preamble above, so both drop.
+    "apk add curl 2>/dev/null",
+)
 
 
 def _normalize_line(line: str) -> list[str] | None:
@@ -108,11 +118,95 @@ def _normalize_line(line: str) -> list[str] | None:
 
 def normalize(script: str) -> list[list[str]]:
     """Normalize a rendered script to its semantic command stream."""
-    return [t for t in (_normalize_line(l) for l in script.splitlines()) if t is not None]
+    # Join backslash-continued lines FIRST: a trailing `\\` is shell
+    # line-wrapping (presentation), not a semantic boundary — tokenizing
+    # the wrapped halves separately chokes on the dangling escape. Applied
+    # to both renders identically. Heredoc BODIES are data, not command
+    # lines (shlex chokes on awk/sed quoting inside them): each body is
+    # emitted as one two-token opaque comparison unit, bypassing _normalize_line.
+    raw = script.splitlines()
+    out: list[list[str]] = []
+    buf = ""
+    heredoc_marker: str | None = None
+    heredoc_lines: list[str] = []
+    for line in raw:
+        if heredoc_marker is not None:
+            if line.strip() == heredoc_marker:
+                out.append(["__HEREDOC__", "\n".join(heredoc_lines)])
+                heredoc_marker = None
+                heredoc_lines = []
+            else:
+                heredoc_lines.append(line.rstrip())
+            continue
+        candidate = (buf + line) if buf else line
+        if _opens_shell_continuation(candidate):
+            # either a trailing backslash (line wrap) or an unterminated
+            # single quote (a printf-embedded script — legal multi-line
+            # shell); both are presentation joins, not command boundaries.
+            # A backslash-newline inside the quoted literal (1.x's
+            # render_shell line-wrap) is equivalent to the clean newline
+            # the Rust renderer emits — normalize both to a plain newline.
+            stripped_c = candidate.rstrip()
+            if stripped_c.endswith("\\"):
+                buf = stripped_c[:-1] + " "
+            else:
+                buf = candidate.replace("\\\n", "\n") + "\n"
+            continue
+        line = candidate
+        buf = ""
+        if (tok := _normalize_line(line)) is not None:
+            out.append(tok)
+        start = _heredoc_start(line)
+        if start is not None:
+            heredoc_marker = start
+    if buf:  # trailing continuation with nothing after it
+        if (tok := _normalize_line(buf.rstrip())) is not None:
+            out.append(tok)
+    return out
+
+
+def _opens_shell_continuation(candidate: str) -> bool:
+    """True when the shell would keep reading: trailing `\\`, or an odd
+    number of unescaped single quotes (multi-line quoted literal)."""
+    stripped = candidate.rstrip()
+    if stripped.endswith("\\"):
+        return True
+    return stripped.count("'") % 2 == 1
+
+
+def _heredoc_start(line: str) -> str | None:
+    """Return the terminator if `line` opens a heredoc (`<< 'EOF'` etc.)."""
+    import re
+
+    m = re.search(r"<<-?\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?", line)
+    return m.group(1) if m else None
 
 
 def _render_tokens(lines: list[list[str]]) -> list[str]:
     return [" ".join(t) for t in lines]
+
+
+def _resolve_target_dir(cargo: str, repo: Path) -> Path:
+    """The EFFECTIVE cargo target directory (#432): the host's global
+    ~/.cargo/config.toml can pin build.target-dir (disk consolidation,
+    2026-10-19), which silently redirects builds away from the repo's
+    ./target while this harness kept looking there — 6 wireguard_server
+    parity cases ERRORed locally with 'missing after cargo build' while
+    CI (no redirect) stayed green. cargo metadata reports the effective
+    directory (config + env + defaults), so ask the source of truth
+    instead of reconstructing the rules."""
+    proc = subprocess.run(
+        [cargo, "metadata", "--format-version", "1", "--no-deps"],
+        cwd=repo, capture_output=True, text=True, timeout=60,
+    )
+    if proc.returncode == 0:
+        try:
+            return Path(json.loads(proc.stdout)["target_directory"])
+        except (json.JSONDecodeError, KeyError):
+            pass
+    # metadata unavailable (exotic toolchain): fall back to the old
+    # env-or-repo guess rather than failing the whole session
+    return Path(os.environ.get("CARGO_TARGET_DIR", str(repo / "target")))
 
 
 @pytest.fixture(scope="session")
@@ -120,7 +214,7 @@ def plan_render_bin() -> Path:
     cargo = shutil.which("cargo")
     if cargo is None:
         pytest.skip("cargo toolchain not available for the Rust parity renderer")
-    target_dir = Path(os.environ.get("CARGO_TARGET_DIR", REPO / "target"))
+    target_dir = _resolve_target_dir(cargo, REPO)
     bin_path = target_dir / "debug" / "conwrt-plan-render"
     if not bin_path.exists():
         build = subprocess.run(
@@ -138,7 +232,57 @@ def plan_render_bin() -> Path:
                 f"{build.stderr.strip()}"
             )
     assert bin_path.exists(), f"{bin_path} missing after cargo build"
+    # #432 consequence 2: a stale-but-present binary (shared global
+    # target dir, built by an older checkout) produced false 'no Rust
+    # profile' reds. The binary carries its build HEAD; mismatch with
+    # the live HEAD = rebuild once and re-verify.
+    _rebuild_if_stale(cargo, bin_path)
     return bin_path
+
+
+def _current_head(repo: Path) -> str:
+    proc = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo,
+                          capture_output=True, text=True, timeout=30)
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def _rebuild_if_stale(cargo: str, bin_path: Path) -> None:
+    import subprocess as sp
+    stamp_proc = sp.run([str(bin_path), "--stamp"], capture_output=True, text=True, timeout=60)
+    stamp = stamp_proc.stdout.strip()
+    if stamp == "unknown":
+        return  # hermetic no-git build: stamped, trusted as-is
+    head = _current_head(REPO)
+    if not head:
+        return  # no git context to compare against
+    if not stamp:
+        # PRE-STAMP binary (built before the flag existed): unverifiable,
+        # and the shared-cache hazard class itself — rebuild.
+        print("parity render bin predates --stamp (unverifiable) — rebuilding")
+    elif stamp != head:
+        print(f"parity render bin is stale (built {stamp[:12]}, HEAD {head[:12]}) — rebuilding")
+    else:
+        return
+    # cargo does not rerun build scripts when only HEAD moved (it caches on
+    # rerun-if-changed inputs = build.rs itself): touch build.rs so the
+    # stamp refreshes, otherwise the rebuild would re-emit the OLD stamp
+    # and the guard would false-fail on its own post-check.
+    build_rs = REPO / "apps" / "conwrt-cli" / "build.rs"
+    try:
+        import time as _t
+        build_rs.touch(exist_ok=True)
+    except OSError:
+        pass
+    build = sp.run([cargo, "build", "-q", "-p", "conwrt-cli", "--bin", "conwrt-plan-render"],
+                   cwd=REPO, capture_output=True, text=True, timeout=600)
+    if build.returncode != 0:
+        pytest.fail(f"stale render bin rebuild failed: {build.stderr.strip()[:400]}")
+    stamp2 = sp.run([str(bin_path), "--stamp"], capture_output=True, text=True, timeout=60).stdout.strip()
+    if stamp2 not in (head, "unknown"):
+        pytest.fail(
+            f"render bin still stale after rebuild: built {stamp2[:12]}, HEAD {head[:12]} "
+            f"(shared target dir thrash?)"
+        )
 
 
 def _load_manifest() -> dict:
@@ -167,22 +311,74 @@ def _fixtures() -> list[dict]:
 def _python_render(fixture: dict) -> str:
     uc = use_cases.get(fixture["use_case"])
     assert uc is not None, f"use case {fixture['use_case']} not registered"
-    assert uc.build_configure_ops is not None, (
-        f"use case {fixture['use_case']} has no ops builder"
-    )
+    # String-script builders (firstboot-class use cases like
+    # maas-portable-lab) carry build_configure returning the script
+    # directly — no ops builder exists by design (#768: plan-side-only).
+    if uc.build_configure_ops is None:
+        assert uc.build_configure is not None, (
+            f"use case {fixture['use_case']} has neither ops nor script builder"
+        )
+        return uc.build_configure(fixture["params"])
+    # Credless vpn-provider rendering: the provider presets fetch
+    # credentials / resolve servers over the network at BUILD time. The
+    # canonical offline recipe (same values as the Rust-side
+    # tests/use_case_goldens.rs regeneration header) stubs those two
+    # module functions — parity fixtures must never touch a live API.
+    stubs = _VPN_PROVIDER_STUBS.get(fixture["use_case"])
+    if stubs:
+        return stubs(uc, fixture["params"])
     return render_shell(uc.build_configure_ops(fixture["params"]))
 
 
-def _rust_render(bin_path: Path, fixture_path: Path) -> str:
+def _make_vpn_stub(module_name: str):
+    import importlib
+
+    def _stub(uc, params):
+        mod = importlib.import_module(f"use_cases.vpn_providers.{module_name}")
+        saved = {n: getattr(mod, n, None) for n in ("_fetch_credentials", "_resolve_server", "_resolve_endpoint")}
+        mod._fetch_credentials = lambda basic: {"username": "svcuser1234", "password": "svcpass5678abcd",
+                                              "nordlynx_private_key": "STUBPRIVKEYbase64filledfortestonly0000=",
+                                              "nordlynx_public_key": "STUBPUBKEYbase64filledfortestonly0000="}
+        mod._resolve_server = lambda value, token, tech: {"station": "193.29.107.10", "hostname": "de500.nordvpn.com"}
+        mod._resolve_endpoint = lambda value, token, tech="wireguard_udp": ("de500.nordvpn.com", "51820", "STUBPUBKEYbase64filledfortestonly0000=")
+        try:
+            return render_shell(uc.build_configure_ops(params))
+        finally:
+            for n, v in saved.items():
+                if v is not None:
+                    setattr(mod, n, v)
+
+    return _stub
+
+
+_VPN_PROVIDER_STUBS = {
+    "vpn-nordvpn": _make_vpn_stub("nordvpn"),
+    "vpn-nordvpn-openvpn": _make_vpn_stub("nordvpn"),
+    "vpn-nordvpn-ikev2": _make_vpn_stub("nordvpn"),
+}
+
+
+NO_RUST_ARM_MARKER = "no Rust Profile arm"
+
+
+def _rust_render(bin_path: Path, fixture_path: Path,
+                 *, allow_missing_arm: bool = False) -> str | None:
     proc = subprocess.run(
         [str(bin_path), str(fixture_path)],
         capture_output=True,
         text=True,
         timeout=120,
     )
-    assert proc.returncode == 0, (
-        f"Rust renderer failed for {fixture_path.name}: {proc.stderr}"
-    )
+    if proc.returncode != 0:
+        # A fixture whose manifest entry documents the no-Rust-arm GAP may
+        # legitimately fail here (the renderer has no Profile for the use
+        # case); every OTHER failure stays a hard assert — the gate must
+        # not learn to swallow real render errors.
+        if allow_missing_arm:
+            return None
+        raise AssertionError(
+            f"Rust renderer failed for {fixture_path.name}: {proc.stderr}"
+        )
     return proc.stdout
 
 
@@ -212,11 +408,38 @@ class TestPlanRendererParity:
         assert fx["expect"] is not None, (
             f"{fx['stem']} missing from manifest.json — record EQUAL or GAP"
         )
-        py = normalize(_python_render(fx["fixture"]))
-        rs = normalize(_rust_render(plan_render_bin, fx["path"]))
-        actual = "EQUAL" if py == rs else "GAP"
-        detail = ""
-        if actual == "GAP":
+        def _safe_norm(script: str):
+            # GAP-class fixtures embed multi-KB daemon scripts in single
+            # printf lines whose awk '\''-idiom quoting shlex cannot
+            # tokenize (tollgate-cellular / net-roles conn-adapter class).
+            # A tokenize failure on EITHER side is a GAP, never a crash —
+            # the recorded status still gates (gaps close loudly).
+            try:
+                return normalize(script), None
+            except AssertionError as err:
+                return None, str(err)[:120]
+
+        py_script = _python_render(fx["fixture"])
+        py, py_err = _safe_norm(py_script)
+        documented_no_arm = any(NO_RUST_ARM_MARKER in r
+                                for r in (fx["entry"] or {}).get("gap_reasons") or [])
+        rs_script = _rust_render(plan_render_bin, fx["path"],
+                                 allow_missing_arm=documented_no_arm)
+        if rs_script is None:
+            # recorded GAP with the no-arm reason: the Rust renderer
+            # refusing the use case IS the recorded parity status
+            assert fx["expect"] == "GAP", (
+                f"{fx['stem']}: Rust renderer has no arm but manifest says EQUAL"
+            )
+            return
+        rs, rs_err = _safe_norm(rs_script)
+        if py_err or rs_err:
+            actual = "GAP"
+            detail = f"(normalizer cannot tokenize: {py_err or rs_err})"
+        else:
+            actual = "EQUAL" if py == rs else "GAP"
+            detail = ""
+        if actual == "GAP" and detail == "":
             detail = "\n".join(
                 difflib.unified_diff(
                     _render_tokens(py),
@@ -242,3 +465,82 @@ class TestPlanRendererParity:
         assert golden.read_text() == _python_render(fx["fixture"]), (
             f"{fx['stem']}: golden out of date — run scripts/update_parity_golden.py"
         )
+
+
+class TestTargetDirResolution:
+    """#432: the render-bin path must follow the EFFECTIVE cargo target
+    dir (config pins, env overrides), not a hardcoded ./target guess."""
+
+    def _fake_cargo(self, tmp_path: Path, target_dir: str) -> str:
+        shim = tmp_path / "cargo"
+        shim.write_text(
+            "#!/bin/sh\n"
+            'printf \'{"target_directory": "%s"}\' "' + target_dir + '"\n'
+            'case "$1" in metadata) exit 0;; esac\n exit 1\n'
+        )
+        shim.chmod(0o755)
+        return str(shim)
+
+    def test_metadata_target_dir_is_used(self, tmp_path):
+        from test_parity_rust_plan import _resolve_target_dir
+        cargo = self._fake_cargo(tmp_path, "/opt/shared-target")
+        assert _resolve_target_dir(cargo, REPO) == Path("/opt/shared-target")
+
+    def test_broken_metadata_falls_back_to_env_or_repo(self, tmp_path, monkeypatch):
+        from test_parity_rust_plan import _resolve_target_dir
+        bad = tmp_path / "cargo"
+        bad.write_text("#!/bin/sh\nexit 1\n")
+        bad.chmod(0o755)
+        monkeypatch.setenv("CARGO_TARGET_DIR", "/tmp/env-target")
+        assert _resolve_target_dir(str(bad), REPO) == Path("/tmp/env-target")
+        monkeypatch.delenv("CARGO_TARGET_DIR")
+        assert _resolve_target_dir(str(bad), REPO) == REPO / "target"
+
+
+class TestRenderBinStampGuard:
+    """#432 consequence 2: unverifiable/stale render binaries rebuild."""
+
+    def _shim(self, path, body, chmod=0o755):
+        path.write_text(body)
+        path.chmod(chmod)
+
+    def test_matching_stamp_does_not_rebuild(self, tmp_path, monkeypatch):
+        from test_parity_rust_plan import _rebuild_if_stale, _current_head
+        head = _current_head(REPO)
+        assert head  # requires git context
+        bin_shim = tmp_path / "render-bin"
+        self._shim(bin_shim, f"#!/bin/sh\necho {head}\n")
+        boom = tmp_path / "cargo"
+        self._shim(boom, "#!/bin/sh\necho 'cargo must not run' >&2\nexit 9\n")
+        monkeypatch.setattr("shutil.which", lambda n: str(boom))
+        # must not raise and must not invoke cargo
+        _rebuild_if_stale(str(boom), bin_shim)
+
+    def test_unknown_stamp_skips_rebuild(self, tmp_path, monkeypatch):
+        from test_parity_rust_plan import _rebuild_if_stale
+        bin_shim = tmp_path / "render-bin"
+        self._shim(bin_shim, "#!/bin/sh\necho unknown\n")
+        boom = tmp_path / "cargo"
+        self._shim(boom, "#!/bin/sh\nexit 9\n")
+        _rebuild_if_stale(str(boom), bin_shim)
+
+    def test_stale_stamp_rebuilds_until_current(self, tmp_path, monkeypatch):
+        import subprocess as sp
+        from test_parity_rust_plan import _rebuild_if_stale, _current_head
+        head = _current_head(REPO)
+        assert head
+        bin_shim = tmp_path / "render-bin"
+        # first --stamp prints stale; the fake cargo REWRITES the shim
+        # to the current head (simulating the rebuild)
+        self._shim(bin_shim, "#!/bin/sh\necho 0000000000000000000000000000000000000000\n")
+        cargo = tmp_path / "cargo"
+        self._shim(
+            cargo,
+            "#!/bin/sh\n"
+            f"printf '#!/bin/sh\\necho {head}\\n' > {bin_shim}\n"
+            f"chmod +x {bin_shim}\nexit 0\n",
+        )
+        _rebuild_if_stale(str(cargo), bin_shim)
+        # the rebuild actually flipped the shim's stamp
+        now = sp.run([str(bin_shim)], capture_output=True, text=True).stdout.strip()
+        assert now == head
