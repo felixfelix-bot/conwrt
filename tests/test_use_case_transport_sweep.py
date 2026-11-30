@@ -34,6 +34,8 @@ REQUIRED_PARAMS = {
         "uplink_key": "benchpass",
         "uplink_password": "benchpass",
     },
+    "ddns": {"domain": "home.example.org", "password": "tok123"},
+    "iot": {"key": "iotpass123"},
     "mesh11sd": {"mesh_id": "testmesh"},
     "fleet_identity": {"salt": "sweep-salt-0123456789"},
     "mptcp-bonding": {
@@ -42,6 +44,7 @@ REQUIRED_PARAMS = {
         "uuid": "test-uuid-1234",
     },
     "vpn-ivpn": {"account_id": "ivpn-test123", "upstream_gateway": "192.168.1.1"},
+    "vpn-node": {"nsec": "0123456789abcdef", "endpoint_host": "vpn.example.com"},
     "vpn-mullvad": {
         "account_token": "1234567890",
         "country": "se",

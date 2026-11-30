@@ -14,6 +14,8 @@ on:
       - "Makefile"
       - "models/**"
       - "scripts/rust_nostd_parity.py"
+      - "scripts/sdk_rust_version.py"
+      - "scripts/openwrt-toolchain.json"
   push:
     branches: [master]
     paths:
@@ -25,10 +27,17 @@ on:
       - ".github/workflows/rust.yml"
       - "rust-toolchain.toml"
       - "scripts/rust_nostd_parity.py"
+      - "scripts/sdk_rust_version.py"
+      - "scripts/openwrt-toolchain.json"
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   rust:
     runs-on: ubuntu-latest
+    timeout-minutes: 30  # workspace test + clippy + no_std parity; the 2026-10 CI-hang class needs a cap
     steps:
       - uses: actions/checkout@v4
       # Follows rust-toolchain.toml (pinned 1.99.0 since #149); installing
@@ -46,6 +55,11 @@ jobs:
       # seeded-divergence self-test; fails before any cargo step.
       - name: no_std crate-list parity (Makefile vs rust.yml)
         run: make rust-nostd-parity
+      # Feed-as-authority audit (tollgate sdk-go-version.sh pattern, rust
+      # leg): openwrt/packages openwrt-<series> lang/rust defines the SDK
+      # lane's rustc; a drifted pin is a stale lane.
+      - name: OpenWrt toolchain pin audit (feed rust-version drift)
+        run: make openwrt-toolchain-check
       - name: fmt + clippy + test + no_std gate
         run: |
           cargo fmt --all -- --check
@@ -116,6 +130,7 @@ jobs:
   # 48 KiB of the ram number is the esp-alloc protocol heap).
   firmware-esp32s3:
     runs-on: ubuntu-latest
+    timeout-minutes: 15  # esp build; vm-lifecycle uses 35 for its heaviest
     steps:
       - uses: actions/checkout@v4
       - name: Install esp-rs Xtensa toolchain (espup 1.98.1.0, esp32s3 only)

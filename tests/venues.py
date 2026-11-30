@@ -24,10 +24,11 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterator, Optional
+from typing import Callable, Iterator, NamedTuple, Optional
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 LAB_YAML = REPO_ROOT / "data" / "lab.yaml"
@@ -49,13 +50,136 @@ class Venue:
         return rest or None
 
 
-def default_runner(args: list[str]) -> "subprocess.CompletedProcess[str]":
+# --- venue acquire queue (#184 / bolty-rs#271 theme) -----------------------
+#
+# Contentions on a labgrid place were an instant SKIP: on a multi-agent
+# host every sibling session holding the place turned the whole venue
+# into "not acquirable" for everyone else. The queue: bounded wait with
+# contention classification — retry while the failure says "held by a
+# sibling", skip fast when the coordinator itself is unreachable.
+
+#: stderr fragments labgrid-client emits when the place is HELD (queue
+#: these) — anything else (refused connection, no route, unknown place)
+#: is an environment failure: skip immediately, waiting cannot help.
+_CONTENTION_MARKERS = (
+    "already acquired",
+    "is acquired",
+    "acquired by",
+    "occupied",
+    "resource busy",
+)
+
+
+class AcquireOutcome(NamedTuple):
+    status: str        # "acquired" | "timeout" | "unavailable"
+    attempts: int
+    waited_s: float
+    last_stderr: str
+
+
+def _is_contention(stderr: str) -> bool:
+    low = stderr.lower()
+    return any(m in low for m in _CONTENTION_MARKERS)
+
+
+def acquire_with_queue(
+    place: str,
+    runner: Optional[Runner] = None,
+    *,
+    queue_timeout_s: Optional[float] = None,
+    poll_s: Optional[float] = None,
+    sleep=time.sleep,
+    monotonic=time.monotonic,
+) -> AcquireOutcome:
+    """Acquire `place`, QUEUEING through sibling contention.
+
+    Retries every `poll_s` while the place is held and the cumulative
+    wait stays under `queue_timeout_s` (env: CONWRT_VENUE_QUEUE_TIMEOUT,
+    default 300; <= 0 restores the single-attempt legacy behavior).
+    Non-contention failures return immediately — a coordinator that is
+    down will not come back because we waited.
+    """
+    runner = runner or default_runner
+    if queue_timeout_s is None:
+        queue_timeout_s = float(os.environ.get("CONWRT_VENUE_QUEUE_TIMEOUT", "300"))
+    if poll_s is None:
+        poll_s = float(os.environ.get("CONWRT_VENUE_QUEUE_POLL", "15"))
+
+    deadline = monotonic() + queue_timeout_s
+    attempts = 0
+    waited = 0.0
+    while True:
+        attempts += 1
+        r = runner(["-p", place, "acquire"])
+        if r.returncode == 0:
+            return AcquireOutcome("acquired", attempts, waited, "")
+        if not _is_contention(r.stderr or ""):
+            return AcquireOutcome("unavailable", attempts, waited, (r.stderr or ""))
+        if monotonic() >= deadline:
+            return AcquireOutcome("timeout", attempts, waited, (r.stderr or ""))
+        sleep(poll_s)
+        waited += poll_s
+
+
+def default_runner(
+    args: list[str], timeout: Optional[float] = 40
+) -> "subprocess.CompletedProcess[str]":
     coordinator = os.environ.get("CONWRT_LABGRID_COORDINATOR", "ai-legion:20408")
     client = os.environ.get("CONWRT_LABGRID_CLIENT", "labgrid-client")
     return subprocess.run(
         [client, "-x", coordinator, *args],
-        capture_output=True, text=True, timeout=40, check=False,
+        capture_output=True, text=True, timeout=timeout, check=False,
     )
+
+
+def _reserve_timeout_s() -> Optional[float]:
+    """#350: the blocking `reserve --wait` gets its OWN queue budget — the
+    40s query default turned an ordinary "queue behind a sibling flash"
+    into a TimeoutExpired abort before the cleanup logic could run.
+    Env: CONWRT_RESERVE_TIMEOUT_S (seconds; ``inf``/``unbounded`` = no
+    timeout — labgrid documents --wait as blocking until allocation).
+    """
+    raw = os.environ.get("CONWRT_RESERVE_TIMEOUT_S", "").strip().lower()
+    if raw in ("inf", "unbounded", ""):
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        return None
+
+
+
+
+def _reservation_token(shell_snippet: str) -> Optional[str]:
+    """Extract the reservation id from `reserve --shell` output.
+
+    labgrid emits `export LG_RESERVATION=<token>` (newer) or
+    `export LG_TOKEN=<token>` (legacy); either is the coordinator's own
+    id — cancel-reservation must use it, never a caller-chosen label.
+    """
+    import re as _re
+
+    for var in ("LG_RESERVATION", "LG_TOKEN"):
+        m = _re.search(rf"{var}=(\S+)", shell_snippet)
+        if m:
+            return m.group(1)
+    return None
+
+
+def _runner_with_reserve_timeout(run: Runner) -> Runner:
+    """Wrap `run` so reserve calls get the #350 queue budget; every other
+    call keeps the runner's own (short) timeout."""
+    budget = _reserve_timeout_s()
+
+    def wrapped(args: list[str]) -> "subprocess.CompletedProcess[str]":
+        if args and args[0] == "reserve":
+            try:
+                return run(args, timeout=budget)  # type: ignore[call-arg]
+            except TypeError:
+                return run(args)  # custom runner without a timeout param
+        return run(args)
+
+    return wrapped
 
 
 def default_place_list() -> str:
@@ -304,21 +428,46 @@ def flash_lease(
         yield FlashLease(place=place, reservation=reservation, dry=True)
         return
 
-    reserved = run(["reserve", f"name={place}", "--name", reservation, "--wait"])
+    # #348: the canonical labgrid reservation protocol — the standard
+    # client rejects `--name` at argument parsing, so the lease never
+    # reached acquire. `reserve --shell --wait` emits a shell snippet
+    # carrying the coordinator-generated reservation token; acquire WITH
+    # that token (not place-only), and cancel-reservation by the SAME
+    # token. The session/story-derived name stays as the human-readable
+    # label via the matcher (`name={place}` matches the place; the label
+    # rides in LG_RESERVATION's snippet when the client supports it).
+    reserve_runner = _runner_with_reserve_timeout(run)
+    reserved = reserve_runner(["reserve", "--shell", "--wait", f"name={place}"])
     if reserved.returncode != 0:
         raise RuntimeError(
-            f"flash_lease: reserve of {place!r} failed (reservation "
-            f"{reservation!r} may need cancel-reservation): "
-            f"{reserved.stderr.strip()[-200:]}"
+            f"flash_lease: reserve of {place!r} failed (session label "
+            f"{reservation!r}; inspect live reservations with "
+            f"`labgrid-client reservations`): {reserved.stderr.strip()[-200:]}"
         )
-    acquired = run(["-p", place, "acquire"])
+    token = _reservation_token(reserved.stdout)
+    # #348: acquire honors the reservation token when the client emits
+    # one (no token = the client's own place-matching; still correct).
+    acquire_args = ["-p", place, "acquire"]
+    if token:
+        acquire_args = ["acquire", "--reservation", token]
+    acquired = run(acquire_args)
     if acquired.returncode != 0:
-        run(["cancel-reservation", reservation])
+        cancel_args = ["cancel-reservation", token] if token else ["cancel-reservation", reservation]
+        run(cancel_args)
         raise RuntimeError(
             f"flash_lease: acquire of {place!r} failed (reservation "
-            f"{reservation!r} canceled): {acquired.stderr.strip()[-200:]}"
+            f"{token or reservation!r} canceled): {acquired.stderr.strip()[-200:]}"
         )
     try:
-        yield FlashLease(place=place, reservation=reservation)
+        yield FlashLease(place=place, reservation=token or reservation)
     finally:
-        run(["-p", place, "release"])
+        # #351: a failed release must be LOUD — silently exiting clean
+        # while the place stays acquired blocks sibling sessions under a
+        # false assumption of relinquished exclusivity.
+        released = run(["-p", place, "release"])
+        if released.returncode != 0:
+            raise RuntimeError(
+                f"flash_lease: RELEASE of {place!r} FAILED — the place may "
+                f"still be acquired (run `labgrid-client -p {place} release` "
+                f"manually): {released.stderr.strip()[-200:]}"
+            )
