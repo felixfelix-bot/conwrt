@@ -19,6 +19,180 @@ The primary use case is flashing devices where serial access is available to tri
 
 The protocol was reverse-engineered by Bjorn Mork and published as `zycast.c` in OpenWrt's `firmware-utils` under GPL-2.0. Conwrt provides three implementations (Go, C, Python), all derived from this reference.
 
+## 1b. THE WRITE WINDOW IS SACRED (bench-proven 2026-11-09/10)
+
+The Multiboot client receives a full pass (~75-150 s at ~100 pkt/s),
+then WRITES the kernel for MINUTES. A power cycle inside that write
+window leaves the unit in a WEDGE state that neither boots nor accepts
+further multicast — three bench incidents, two units, all the same
+shape (recovery by serial only). Protocol that has now produced BOTH a
+clean flash and (when violated) a wedge:
+
+  1. sender streaming (bounded loops, >=15; ~25 min total)
+  2. ONE power cycle to enter the listen window
+  3. hands COMPLETELY off until the sender finishes + 10 min
+     (no probes that power-cycle, no second cycle "to check")
+  4. one final boot cycle
+
+Notes from the incident chain: a healthy unit's bootloader also writes
+silently during the stream and boots the NEW kernel on the next cycle
+(the 2026-11-09 Rust-sender flash of a production NR7101 booted its
+image only at the post-stream cycle); and the C reference tool sends a
+single pass per invocation — wrapper-looping it invites exactly the
+compressed timing that wedges units. Prefer the bounded-loop senders.
+
+## 1c. The FIRST flash runs from RAM — nothing persists (by design)
+
+**The image zycast writes is the initramfs-recovery image, not the
+destination firmware.** This is the single most common "did my flash
+fail?" confusion on freshly-zycast'd units (paid for again on a remote
+bring-up, 2026-11-24: unit diagnosed as "no persistent overlay, no UBI
+attached, config vanishing on reboot — firmware missing or damaged?"
+None of the above — it was sitting at stage 1 of a two-stage flow).
+
+**Why (the mechanism):**
+
+1. zycast writes ONLY the kernel slots (`Kernel` mtd3 + `Kernel2` mtd5 on
+   the NR7101 — the tool flashes both simultaneously). The image it
+   carries is the `initramfs-recovery` build: a self-contained
+   kernel+rootfs *ramdisk* (RAS/zytrx container). Bootloader/Fact/Config
+   partitions are untouched; the data/UBI area is neither written nor
+   attached.
+2. On boot, Z-Loader copies that image into RAM and jumps to it
+   ("Starting application at …"). The kernel's root filesystem IS the
+   ramdisk — there is no flash rootfs to mount, so **no overlay
+   (rootfs_data) exists or is ever mounted, and no UBI attach happens**.
+3. OpenWrt persistence lives in the overlay. No overlay → `/` is tmpfs →
+   every `uci commit`, every installed key, every DHCP suppression dies
+   at reboot. Dropbear host keys are regenerated each boot (expect
+   host-key churn between sessions).
+4. This is deliberate: initramfs-recovery is the *recovery vehicle* — a
+   known-good, hardware-minimal OpenWrt that boots regardless of flash
+   state, giving you SSH/network to install the real firmware. It is a
+   staging stage, not a fault and not the destination.
+
+**The correct two-stage sequence (NR7101-proven):**
+
+```
+stage 1: zycast initramfs-recovery  →  boots at 192.168.1.1, RAM-only
+stage 2: from that environment: sysupgrade -n [-f overlay.tar.gz] <permanent-sysupgrade-image>
+         →  writes kernel+rootfs; FIRST boot of the permanent image
+            creates the overlay → persistence begins
+```
+
+Rules that follow:
+
+- **Treat a post-zycast unit as a live grenade on any shared segment.**
+  The initramfs image is stock OpenWrt: DHCP + RA on br-lan 192.168.1.1.
+  Because nothing persists, your runtime suppression does not survive a
+  reboot — the rogue-DHCP exposure exists until stage 2 completes. Keep
+  the unit on an isolated port/VLAN (or disconnected uplink) for the
+  whole staging window (topology options: `docs/PROVISIONING.md` §2).
+- **Don't diagnose "broken persistence" before stage 2.** Symptoms of a
+  healthy stage-1 unit: `/` is tmpfs, no `/overlay` mount, no UBI
+  attach, `uci commit` works but vanishes, host keys change every boot.
+  Verify stage with `mount | grep -E 'overlay|ubi'` (absence = stage 1)
+  and `cat /tmp/sysinfo/board_name`.
+- **Set the desired identity IN stage 2, atomically.** conwrt's
+  sysupgrade path (`scripts/conwrt/flash_utils.py`) already ships a
+  `sysupgrade -n -f <overlay.tar.gz>` overlay carrying the rogue-DHCP
+  triple (and optionally an authorized key). Since the 2026-11-24
+  follow-up, `scripts/profile/overlay.py: build_overlay_tarball()` also
+  accepts `lan_ip=` — a delta-only uci-defaults script
+  (`etc/uci-defaults/99-conwrt-lan-ip`) that sets
+  `network.lan.ipaddr` on the permanent image's first boot, so the unit
+  comes up on YOUR address, never competing on 192.168.1.1. The value is
+  validated as a bare IPv4 literal (injection/typo guard). For a
+  full-flavored first boot (hostname, keys, packages) use the ASU /
+  imagebuilder bake path instead (`docs/gotchas.md` §"ASU", QUICKSTART
+  build recipe on the bench).
+- **Rebooting a stage-1 unit is free — and undoing.** Anything not yet
+  carried into stage 2 is lost by design; re-run it after the permanent
+  image boots (or put it in the overlay).
+
+Related species-level footgun (applies to every initramfs-recovery flow,
+not just zycast): `docs/gotchas.md` §"First flash runs from RAM".
+
+## 1d. WHY initramfs is the zycast payload (and why we don't zycast the permanent image)
+
+Design review (2026-11-24), because "can't we just flash the permanent
+image directly and skip the confusing stage?" is the natural next
+question after §1c:
+
+1. **zycast is a dumb byte pipe; sysupgrade is the safety gate.** The
+   Z-Loader Multiboot client checksums each packet (byte-sum) and writes
+   bytes to the kernel slots. It performs NO image validation against
+   the device, no rootfs handling, no overlay setup. `sysupgrade` is
+   where our last-line-of-defense hardware validation lives (the
+   "Device X not supported by this image" gate — see AGENTS "NEVER Force
+   Sysupgrade"), plus overlay creation and the atomic `-f` overlay
+   (rogue-DHCP triple, key, lan_ip). Keeping the permanent install
+   inside sysupgrade keeps every gate in the loop; zycast'ing a
+   permanent image directly would bypass them all.
+2. **The initramfs payload is flash-state-agnostic — that's the point
+   of a recovery vehicle.** A kernel+ramdisk makes zero assumptions
+   about what else is in flash: no squashfs rootfs to find in the slot,
+   no overlay to expect, no UBI to attach. It boots from an arbitrary
+   prior state (half-written slots, foreign firmware, empty data area) —
+   exactly the states a bootloader-recovery entry is for.
+3. **The write window is the worst possible experiment site.** A
+   RAS-wrapped squashfs-sysupgrade image would *probably* boot on ramips
+   (combined images are self-locating), but it is unproven on this
+   fleet, and the documented wedge class (2026-11-09/10: interrupted or
+   non-accepting multicast writes leave units that neither boot nor
+   accept further multicast) makes payload-class experiments on the
+   zycast path expensive to fail. Do not flip the default to direct-
+   permanent without a deliberate hardware-validation campaign (tracked
+   in the issue linked from the model JSON's `post_flash` note).
+4. **Initramfs is NOT the default everywhere — only the recovery
+   entry.** A unit already running OpenWrt (any era) goes straight to
+   `sysupgrade`; there is no initramfs stage on that path at all. The
+   two-stage flow exists precisely for stock/dark/bootlooping units
+   where nothing else can reach the box. conwrt's generic oem-http/ftp
+   flow likewise chains initramfs → automatic permanent install when
+   both images are present, and treats "initramfs only" as the explicit
+   reduced mode.
+
+**Verdict:** keep initramfs as the zycast default (recovery semantics +
+gate preservation); the two-stage cost is one extra reboot (~3 min) and,
+since #780, a single atomic stage-2 command that carries the unit's
+whole identity. Direct-to-permanent zycast stays an opt-in experiment
+behind hardware validation, not a default.
+
+## 1e. Zycast-to-profile: where identity can and cannot ride today
+
+Design review (2026-11-24) of "can I zycast a unit TO a profile (IP,
+DHCP off, keys) instead of configuring after the flash?":
+
+**Stage 2 (the permanent image) — fully covered, two ways:**
+
+| Path | What carries identity | When to use |
+|---|---|---|
+| Baked image (imagebuilder) | `conwrt profile` plan → uci-defaults fragments (LAN-IP modes incl. per-model subnet, MAC-suffix hostname, DHCP-off triple, ssh keys, password, TOFB) baked into a custom sysupgrade image via `FILES=` | fleet-flavored images; proven (bench `nr7101-wwand-v2c` release) |
+| Stock image + overlay (#780) | `build_overlay_tarball(disable_dhcp=, authorized_keys=, lan_ip=)` attached with `sysupgrade -n -f` | one-offs on stock downloads; no build step |
+
+**Stage 1 (the zycast'd boot itself) — NOT covered, by construction:**
+the payload is the stock `initramfs-recovery.bin` from downloads; a
+compressed kernel image cannot be amended post-hoc, and the
+imagebuilder does not emit initramfs images at all (verified against
+the 25.12.6 ramips/mt7621 IB — no initramfs in `profiles.json`;
+initramfs is a full-build artifact). So a stock-zycast'd unit WILL come
+up at 192.168.1.1 with DHCP+RA armed for its stage-1 life; that is why
+§1c mandates the isolated staging segment.
+
+**Closing the gap (tracked, opt-in):** a custom initramfs built ONCE by
+the SDK/full-build lane with the same `FILES=`/uci-defaults profile
+bits gives every stage-1 boot the operator's IP + silent DHCP + keys
+(uci-defaults re-run on each ramdisk boot — persistence is irrelevant
+at this stage). The zycast sender side needs no change (same image
+class). The stretch variant — an initramfs that also pulls and
+self-installs the stage-2 sysupgrade image from a declared server —
+would make zycast a true one-touch provisioner, but auto-flashing on a
+recovery vehicle needs hard guards (board-match + sha verify + no
+retry loop) and is deliberately out of the first cut. Both tracked in
+the issue linked from the model JSON `post_flash` note; the default
+flow remains stock stage 1 + one-command stage 2.
+
 ## 2. Implementations
 
 | Feature | Go (`cmd/zycast/`) | C (via `scripts/zycast.py`) | Python (`scripts/zycast.py` fallback) | Rust (`conwrt-protocols::zycast` core + `conwrt zycast` CLI) |
@@ -179,7 +353,7 @@ On devices with dual-image layout (NR7101), zycast writes to both firmware slots
 - **Verify Z-Loader mode**: The bootloader only listens for multicast when Z-Loader is active. Use serial console to confirm Z-Loader is running (look for "Multiboot Listening..." or "Press any key" message).
 - **Serial trigger**: If the device boots normally without entering Z-Loader, connect serial and press Escape during boot delay to enter Z-Loader manually.
 - Monitor BOTH the old IP and 192.168.1.1. The IP changes after flashing to OpenWrt default.
-- Check if 192.168.1.0/24 conflicts with your local network. If it does, SSH through the switch instead.
+- Check if 192.168.1.0/24 conflicts with your local network. If it does, don't put the device on that segment at all — see `docs/PROVISIONING.md` §2 for the three safe connection topologies (direct ethernet, a spare OpenWrt device as flash host, or a managed bench switch).
 - Increase `--loops` (try 5 or more).
 - Verify the VLAN interface is up and has an IP address.
 - Check PoE status: `ubus call poe info` on the switch. The port should show "Delivering power".
@@ -197,3 +371,29 @@ ip link set switch.1002 up
 **Device reflashes on every boot**: Kill the zycast process after a successful flash. If the device is in Z-Loader mode and zycast is running, the bootloader will reflash on every power cycle.
 
 **Wrong port assignment**: Verify which physical port the target is connected to. On the GS1900-8HP, `lan2` is PoE port 2. Check with `ubus call poe info` to see which ports show "Delivering power".
+
+## Receiver model and simulator (RE-derived)
+
+The NR7101 bootloader's zycast receive state machine is now encoded as
+`conwrt-protocols::zycast_receiver` — reverse-engineered from the STAGE-2
+blob (evidence-graded source: conwrt-bench `docs/research/2026-11-10-zloader-re-findings.md`):
+the gate chain (magic → type → dedup → strict in-order seq → folded checksum),
+rollback-to-chunk-0 on out-of-order, per-type completion mask, and stream
+completion when the mask equals the sender's declared total mask. The
+wrap dance's exact pointer choreography is [S]-grade in the source, so
+completion is modeled as block COVERAGE (behaviorally identical for any
+sender ordering).
+
+`conwrt-zycast::simulator` wraps the model in a real UDP socket: a
+faithful fake Z-Loader. The e2e suite runs the REAL sender against it —
+clean runs reconstruct byte-exact, a forced packet loss heals via loop
+restart (the bench-proven reason loops exist, now pinned as a test), and
+late joiners (bootloader entering its window mid-send) complete on the
+next loop.
+
+Sender-side gains from the RE: the magic gate now accepts the magics the
+bootloader actually validates (HDR0/HDR4 — the legacy 83 80 00 00 constant
+was from another ZyXEL family and would have refused real NR7101 images),
+and `--expect-model <hex>` refuses BEFORE multicast any image whose RAS
+model-ID field would be refused at flash-commit ("Wrong Model ID!!" —
+the wrong-unit class). For NR7101: `--expect-model 7101`.
