@@ -25,7 +25,7 @@ use crate::plan::{
     FleetIdentityProfile, GuestWifiProfile, IotProfile, Ipv6WanProfile, Mesh11sdProfile,
     MptcpBondingProfile, Mwan3Profile, NetRolesProfile, NetUplink, NodnsProfile, OpenClashProfile,
     OpenPerfClientProfile, OpenPerfServerProfile, PbrProfile, Profile, RescueWatchdogProfile,
-    SqmProfile, SshHardeningProfile, SslProfile, TetherProfile, TetherVariant,
+    RadiusNasProfile, SqmProfile, SshHardeningProfile, SslProfile, TetherProfile, TetherVariant,
     TollgateCellularProfile, TollgateProfile, TollgateSecurityProfile, TravelmateProfile,
     VpnIvpnProfile, VpnMullvadProfile, VpnNodeProfile, VpnNordvpnIke2Profile,
     VpnNordvpnOpenvpnProfile, VpnNordvpnProfile, VpnOpenvpnProfile, VpnPiaOpenvpnProfile,
@@ -491,6 +491,18 @@ pub fn profile_from_fixture(fixture: &serde_json::Value) -> Result<Profile, Stri
                 nsec: get_str(&params, "nsec").unwrap_or_default(),
             };
             Ok(Profile::ApNostrId(p))
+        }
+        "radius-nas" => {
+            let p = RadiusNasProfile {
+                auth_server: get_str(&params, "auth_server").unwrap_or_default(),
+                auth_port: get_str(&params, "auth_port").unwrap_or_default(),
+                auth_secret: get_str(&params, "auth_secret").unwrap_or_default(),
+                acct_server: get_str(&params, "acct_server").unwrap_or_default(),
+                acct_port: get_str(&params, "acct_port").unwrap_or_default(),
+                acct_secret: get_str(&params, "acct_secret").unwrap_or_default(),
+                ssid: get_str(&params, "ssid").unwrap_or_default(),
+            };
+            Ok(Profile::RadiusNas(p))
         }
         "vpn-node" => {
             let mut p = VpnNodeProfile::default();

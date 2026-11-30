@@ -136,6 +136,7 @@
 
 use conwrt_core::plan::{
     AdguardProfile, ApNostrIdProfile, AutoSqmProfile, ConfigurationWizzardProfile, DdnsProfile,
+    RadiusNasProfile,
     DohProfile, FipsBluetoothRfcommProfile, GuestWifiProfile, IotProfile, Ipv6WanProfile,
     Mesh11sdProfile, MptcpBondingProfile, Mwan3Profile, NodnsProfile, OpenClashProfile,
     OpenPerfClientProfile, OpenPerfServerProfile, PbrProfile, Profile, RescueWatchdogProfile,
@@ -217,7 +218,12 @@ fn command_lines(script: &str) -> Vec<String> {
 }
 
 fn assert_plan_matches_golden(profile: Profile, golden: &str) {
-    let model = model_with_capabilities(profile.requires().first().map(|cap| vec![(*cap).into()]));
+    // Supply ALL declared capabilities, not just the first. radius-nas needs
+    // both ethernet and wifi; providing only the first made the plan fail with
+    // "lacks required capability wifi", which is a harness limitation rather
+    // than a property of the profile.
+    let needs: Vec<String> = profile.requires().iter().map(|c| (*c).into()).collect();
+    let model = model_with_capabilities(if needs.is_empty() { None } else { Some(needs) });
     let plan = plan_profile(&DeviceState::OpenWrt, &model, &profile)
         .unwrap_or_else(|e| panic!("plan must build: {e}"));
     let rendered = render_shell(&plan);
@@ -549,6 +555,53 @@ fn ap_nostr_id_matches_1x_golden() {
 }
 
 #[test]
+fn radius_nas_matches_1x_golden() {
+    assert_plan_matches_golden(
+        Profile::RadiusNas(RadiusNasProfile {
+            auth_server: "tollgate.example.com".into(),
+            auth_port: "1812".into(),
+            auth_secret: "PLACEHOLDER-AUTH-SECRET".into(),
+            acct_server: String::new(),
+            acct_port: "1813".into(),
+            acct_secret: String::new(),
+            ssid: String::new(),
+        }),
+        include_str!("goldens/radius-nas.sh"),
+    );
+}
+
+/// The accounting fields default to the auth equivalents. This is behaviour the
+/// golden above cannot show, because the golden uses the defaults.
+#[test]
+fn radius_nas_accounting_defaults_to_auth() {
+    let p = RadiusNasProfile {
+        auth_server: "radius.example.com".into(),
+        auth_secret: "PLACEHOLDER-AUTH-SECRET".into(),
+        ..RadiusNasProfile::default()
+    };
+    assert_eq!(p.acct_server_or_auth(), "radius.example.com");
+    assert_eq!(p.acct_secret_or_auth(), "PLACEHOLDER-AUTH-SECRET");
+    assert_eq!(p.auth_port_or_default(), "1812");
+    assert_eq!(p.acct_port_or_default(), "1813");
+}
+
+/// An explicit accounting server must win over the fallback.
+#[test]
+fn radius_nas_explicit_accounting_overrides_default() {
+    let p = RadiusNasProfile {
+        auth_server: "auth.example.com".into(),
+        auth_secret: "PLACEHOLDER-AUTH-SECRET".into(),
+        acct_server: "acct.example.com".into(),
+        acct_secret: "PLACEHOLDER-ACCT-SECRET".into(),
+        acct_port: "1646".into(),
+        ..RadiusNasProfile::default()
+    };
+    assert_eq!(p.acct_server_or_auth(), "acct.example.com");
+    assert_eq!(p.acct_secret_or_auth(), "PLACEHOLDER-ACCT-SECRET");
+    assert_eq!(p.acct_port_or_default(), "1646");
+}
+
+#[test]
 fn tollgate_matches_1x_golden() {
     assert_plan_matches_golden(
         Profile::Tollgate(TollgateProfile {
@@ -757,4 +810,28 @@ fn sqm_and_doh_renders_unchanged_shape() {
     assert!(script.contains(
         "uci set https-dns-proxy.main.resolver_url='https://cloudflare-dns.com/dns-query'"
     ));
+}
+
+/// The site bundle renders every profile with `{{name}}` tokens, so the Rust
+/// twin must accept a whole-value placeholder the same way the Python builder
+/// does. Anything that only CONTAINS a placeholder must still be refused — this
+/// is the property that keeps the preview path from weakening the gate.
+#[test]
+fn radius_nas_accepts_whole_placeholder_but_not_smuggled() {
+    let ok = RadiusNasProfile {
+        auth_server: "{{auth_server}}".into(),
+        auth_secret: "{{auth_secret}}".into(),
+        ..RadiusNasProfile::default()
+    };
+    assert!(ok.validate().is_ok(), "whole-value placeholder must validate");
+
+    for (field, bad) in [
+        ("auth_server smuggled", RadiusNasProfile { auth_server: "{{x}};reboot".into(), auth_secret: "PLACEHOLDER-AUTH-SECRET".into(), ..Default::default() }),
+        ("auth_server quoted",   RadiusNasProfile { auth_server: "a'{{x}}".into(), auth_secret: "PLACEHOLDER-AUTH-SECRET".into(), ..Default::default() }),
+        ("auth_secret smuggled", RadiusNasProfile { auth_server: "tollgate.example.com".into(), auth_secret: "{{x}};reboot".into(), ..Default::default() }),
+        ("ssid smuggled",        RadiusNasProfile { auth_server: "tollgate.example.com".into(), auth_secret: "PLACEHOLDER-AUTH-SECRET".into(), ssid: "{{x}}'".into(), ..Default::default() }),
+        ("auth_port smuggled",   RadiusNasProfile { auth_server: "tollgate.example.com".into(), auth_secret: "PLACEHOLDER-AUTH-SECRET".into(), auth_port: "{{x}};id".into(), ..Default::default() }),
+    ] {
+        assert!(bad.validate().is_err(), "{field} must be rejected");
+    }
 }

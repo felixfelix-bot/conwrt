@@ -4531,6 +4531,116 @@ pub(super) fn plan_ap_nostr_id(
     })
 }
 
+pub(super) fn plan_radius_nas(
+    model: &DeviceModel,
+    p: &RadiusNasProfile,
+) -> Result<Plan, Unsupported> {
+    p.validate()?;
+    let auth_server = &p.auth_server;
+    let auth_port = p.auth_port_or_default();
+    let auth_secret = &p.auth_secret;
+    let acct_server = p.acct_server_or_auth();
+    let acct_port = p.acct_port_or_default();
+    let acct_secret = p.acct_secret_or_auth();
+
+    let mut ops = vec![
+        PlanOp::Shell {
+            command: "# --- RADIUS NAS (WPA2/WPA3-Enterprise) ---".into(),
+        },
+        PlanOp::Shell {
+            command: "# Requires the EAP-capable wpad: the stock wpad-basic-mbedtls cannot do 802.1X. packages_remove handles this before the plan runs.".into(),
+        },
+        PlanOp::Shell {
+            command: String::new(),
+        },
+        PlanOp::Shell {
+            command: "# --- Turn on 802.1X and point the AP at the RADIUS server ---".into(),
+        },
+        PlanOp::Shell {
+            command: "for _s in $(uci show wireless 2>/dev/null | grep '=wifi-iface' | cut -d. -f2 | cut -d= -f1); do".into(),
+        },
+        PlanOp::Shell {
+            command: "  uci set wireless.$_s.encryption='wpa2+ccmp'".into(),
+        },
+        PlanOp::Shell {
+            command: "  uci set wireless.$_s.ieee8021x='1'".into(),
+        },
+        PlanOp::Shell {
+            command: format!("  uci set wireless.$_s.auth_server='{}'", auth_server),
+        },
+        PlanOp::Shell {
+            command: format!("  uci set wireless.$_s.auth_port='{}'", auth_port),
+        },
+        PlanOp::Shell {
+            command: format!("  uci set wireless.$_s.auth_secret='{}'", auth_secret),
+        },
+        PlanOp::Shell {
+            command: format!("  uci set wireless.$_s.acct_server='{}'", acct_server),
+        },
+        PlanOp::Shell {
+            command: format!("  uci set wireless.$_s.acct_port='{}'", acct_port),
+        },
+        PlanOp::Shell {
+            command: format!("  uci set wireless.$_s.acct_secret='{}'", acct_secret),
+        },
+        PlanOp::Shell {
+            command: "  uci set wireless.$_s.acct_interval='60'".into(),
+        },
+    ];
+
+    if !p.ssid.is_empty() {
+        // Inserted at the same position as the Python builder so the two
+        // renderings stay byte-identical.
+        ops.push(PlanOp::Shell {
+            command: format!("  uci set wireless.$_s.ssid='{}'", p.ssid),
+        });
+    }
+
+    ops.extend(vec![
+        PlanOp::Shell {
+            command: "done".into(),
+        },
+        PlanOp::Shell {
+            command: String::new(),
+        },
+        PlanOp::CommitUci {
+            config: "wireless".into(),
+        },
+        PlanOp::Service {
+            name: "network".into(),
+            action: ServiceAction::Reload,
+        },
+        PlanOp::Shell {
+            command: "wifi reload 2>/dev/null || true".into(),
+        },
+        PlanOp::Shell {
+            command: String::new(),
+        },
+        PlanOp::Shell {
+            command: "# --- Status (never prints the shared secrets) ---".into(),
+        },
+        PlanOp::Shell {
+            command: format!(
+                "echo \"RADIUS NAS configured: auth={auth_server}:{auth_port} acct={acct_server}:{acct_port}\""
+            ),
+        },
+    ]);
+
+    let verification = vec![VerificationCheck {
+        description: "every wifi-iface carries ieee8021x=1 and all six RADIUS keys".into(),
+        command: "for _s in $(uci show wireless 2>/dev/null | grep '=wifi-iface' | cut -d. -f2 | cut -d= -f1); do echo \"section=$_s\" four=\"$(uci -q get wireless.$_s.ieee8021x)\" asrv=\"$(uci -q get wireless.$_s.auth_server)\" ap=\"$(uci -q get wireless.$_s.auth_port)\" asec=\"$(uci -q get wireless.$_s.auth_secret)\" csrv=\"$(uci -q get wireless.$_s.acct_server)\" cp=\"$(uci -q get wireless.$_s.acct_port)\" csec=\"$(uci -q get wireless.$_s.acct_secret)\" [ \"$four\" = \"1\" ] && [ -n \"$asrv\" ] && [ -n \"$ap\" ] && [ -n \"$asec\" ] && [ -n \"$csrv\" ] && [ -n \"$cp\" ] && [ -n \"$csec\" ] && echo \"OK: $_s\" || echo \"MISSING: $_s\"; done".into(),
+        expect_contains: "OK:".into(),
+    }];
+
+    Ok(Plan {
+        profile_id: "radius-nas".into(),
+        model_id: model.id.clone(),
+        ops,
+        verification,
+        warnings: Vec::new(),
+    })
+}
+
 pub(super) fn plan_mptcp_bonding(
     model: &DeviceModel,
     mp: &MptcpBondingProfile,

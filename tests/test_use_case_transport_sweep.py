@@ -27,6 +27,10 @@ from use_cases import registry
 # Same stub values the provider op tests use (test_vpn_provider_ops.py)
 # — the builds are offline; the network work happens on-device.
 REQUIRED_PARAMS = {
+    "radius-nas": {
+        "auth_server": "radius.example.com",
+        "auth_secret": "PLACEHOLDER-AUTH-SECRET",
+    },
     "maas-portable-lab": {
         "bench_gateway": "192.168.105.10",
         "maas_ip": "192.168.105.20",

@@ -1237,6 +1237,197 @@ scripts/generate_nostr_keypair.py — the planner does not generate keys)"
     }
 }
 
+/// Per-AP RADIUS NAS configuration — port of the `radius-nas` preset
+/// (`scripts/use_cases/radius_nas.py`). Replaces the stock
+/// `wpad-basic-mbedtls` with the EAP-capable `wpad-mbedtls`, enables
+/// `ieee8021x`, and writes the six RADIUS keys on every `wifi-iface`.
+///
+/// Parameter names mirror the keys `tollgate-auth init` emits in
+/// `ap-onboarding.txt` so an operator can paste values across without
+/// renaming. `acct_server`/`acct_secret` default to the auth equivalents,
+/// which is why they are allowed to be empty here but the auth pair is not.
+///
+/// Every value lands inside a single-quoted `uci` assignment, so each field
+/// carries a hard charset gate: a quote-bearing secret would close the quote
+/// and run arbitrary shell on the router. Same lesson as `ApNostrIdProfile`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RadiusNasProfile {
+    /// RADIUS auth server: hostname or IP literal. Required.
+    pub auth_server: String,
+    /// RADIUS auth port. Defaults to 1812 when empty.
+    pub auth_port: String,
+    /// Shared secret for the auth server. Required.
+    pub auth_secret: String,
+    /// RADIUS accounting server. Empty falls back to `auth_server`.
+    pub acct_server: String,
+    /// RADIUS accounting port. Defaults to 1813 when empty.
+    pub acct_port: String,
+    /// Shared secret for the accounting server. Empty falls back to `auth_secret`.
+    pub acct_secret: String,
+    /// Optional SSID rename. Empty leaves the current SSID alone.
+    pub ssid: String,
+}
+
+impl RadiusNasProfile {
+    pub fn auth_port_or_default(&self) -> &str {
+        if self.auth_port.is_empty() {
+            "1812"
+        } else {
+            &self.auth_port
+        }
+    }
+
+    pub fn acct_port_or_default(&self) -> &str {
+        if self.acct_port.is_empty() {
+            "1813"
+        } else {
+            &self.acct_port
+        }
+    }
+
+    pub fn acct_server_or_auth(&self) -> &str {
+        if self.acct_server.is_empty() {
+            &self.auth_server
+        } else {
+            &self.acct_server
+        }
+    }
+
+    pub fn acct_secret_or_auth(&self) -> &str {
+        if self.acct_secret.is_empty() {
+            &self.auth_secret
+        } else {
+            &self.acct_secret
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), Unsupported> {
+        validate_radius_host(&self.auth_server, "auth_server")?;
+        if !self.acct_server.is_empty() {
+            validate_radius_host(&self.acct_server, "acct_server")?;
+        }
+
+        validate_radius_port(self.auth_port_or_default(), "auth_port")?;
+        validate_radius_port(self.acct_port_or_default(), "acct_port")?;
+
+        validate_radius_secret(&self.auth_secret, "auth_secret")?;
+        if !self.acct_secret.is_empty() {
+            validate_radius_secret(&self.acct_secret, "acct_secret")?;
+        }
+
+        if !self.ssid.is_empty() {
+            if is_whole_placeholder(&self.ssid) {
+                return Ok(());
+            }
+            if self.ssid.chars().count() > 32 {
+                return Err(Unsupported::InvalidParams(
+                    "ssid must be at most 32 characters".into(),
+                ));
+            }
+            if self
+                .ssid
+                .chars()
+                .any(|c| matches!(c, '\'' | '"' | '\\' | '`' | '$' | '\n' | '\r' | '\0'))
+            {
+                return Err(Unsupported::InvalidParams(
+                    "ssid must not contain quotes, backslashes, backticks, '$' or control characters"
+                        .into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// True when the value is exactly a `{{name}}` placeholder and nothing else.
+///
+/// The site bundle renders every profile with `{{name}}` tokens and substitutes
+/// them in the browser, so the preview path must build a plan from placeholders.
+/// ONLY a whole-value placeholder is accepted: `{{x}};reboot` and `a'{{x}}` are
+/// still rejected, so this cannot smuggle a value past the charset gates. Must
+/// stay in sync with `_is_whole_placeholder` in scripts/use_cases/radius_nas.py.
+fn is_whole_placeholder(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() < 5 || !value.starts_with("{{") || !value.ends_with("}}") {
+        return false;
+    }
+    let inner = &value[2..value.len() - 2];
+    let mut chars = inner.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn validate_radius_host(value: &str, field: &str) -> Result<(), Unsupported> {
+    let v = value.trim();
+    if v.is_empty() {
+        return Err(Unsupported::InvalidParams(format!("{field} is required")));
+    }
+    if is_whole_placeholder(v) {
+        return Ok(());
+    }
+    if v.len() > 253 {
+        return Err(Unsupported::InvalidParams(format!(
+            "{field} is too long (max 253 characters)"
+        )));
+    }
+    // IP literal, or a hostname of [A-Za-z0-9.-] that starts and ends alphanumeric.
+    if v.parse::<std::net::IpAddr>().is_ok() {
+        return Ok(());
+    }
+    let bytes = v.as_bytes();
+    let alnum = |b: u8| b.is_ascii_alphanumeric();
+    if !alnum(bytes[0]) || !alnum(bytes[bytes.len() - 1]) {
+        return Err(Unsupported::InvalidParams(format!(
+            "{field} must be a hostname or IP address: got {value:?}"
+        )));
+    }
+    if !bytes.iter().all(|b| alnum(*b) || *b == b'.' || *b == b'-') {
+        return Err(Unsupported::InvalidParams(format!(
+            "{field} must contain only letters, digits, dots and dashes: got {value:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_radius_port(value: &str, field: &str) -> Result<(), Unsupported> {
+    if is_whole_placeholder(value.trim()) {
+        return Ok(());
+    }
+    let port: u32 = value
+        .trim()
+        .parse()
+        .map_err(|_| Unsupported::InvalidParams(format!("{field} must be a number, got {value:?}")))?;
+    if !(1..=65535).contains(&port) {
+        return Err(Unsupported::InvalidParams(format!(
+            "{field} must be between 1 and 65535, got {port}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_radius_secret(value: &str, field: &str) -> Result<(), Unsupported> {
+    if value.is_empty() {
+        return Err(Unsupported::InvalidParams(format!("{field} is required")));
+    }
+    if is_whole_placeholder(value) {
+        return Ok(());
+    }
+    let ok_len = (8..=128).contains(&value.len());
+    let ok_chars = value.bytes().all(|b| {
+        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
+    });
+    if !ok_len || !ok_chars {
+        return Err(Unsupported::InvalidParams(format!(
+            "{field} must be 8-128 characters of [A-Za-z0-9._~+/=-] — no quotes, \
+             spaces or shell metacharacters (it is written into a single-quoted uci assignment)"
+        )));
+    }
+    Ok(())
+}
+
 /// OpenTollGate — Bitcoin/Lightning payment gateway for selling
 /// internet access — port of the tested 1.x `tollgate` preset
 /// (`scripts/use_cases/tollgate.py`, ops characterization + transport
