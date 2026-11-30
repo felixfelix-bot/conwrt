@@ -1,9 +1,25 @@
 # NR7101 eSIM Playbook — OpenWrt + silent.link/nadanada on a 9eSIM, reader-free
 
+> **Deployment counterparts:** the supported SIM modes — local 9eSIM,
+> physical ice+ card, and an Android phone over Bluetooth SAP — are in
+> [NR7101-SIM-MODES.md](NR7101-SIM-MODES.md). That guide owns the UCI plans,
+> the phone pairing/permissions and the recovery steps; this playbook is the
+> eSIM download/enable deep dive.
+
 **The pitch:** provision a current OpenWrt image on the Zyxel NR7101, then buy
-and provision eSIM profiles (silent.link, nadanada) onto a physical **9eSIM
+and provision eSIM profiles (nadanada $0.99, silent.link) onto a physical **9eSIM
 (ECP3 eUICC)** seated in the NR7101's SIM slot — **using only the NR7101's own
-modem as the smartcard reader**. No external reader, no SIM removal. The
+modem as the smartcard reader**. No external reader, no SIM removal.
+
+**Free profiles are production profiles, not test profiles**: the "free"
+options (BetterRoaming, Speedtest Travel) are real commercial profiles with
+zero data entitlement — they connect to a real tower, get a real IP, resolve
+DNS, then block data transit until you buy a plan through the provider's
+account/payment page. They prove the chain (card → transport → auth →
+download → install → enable → attach) but don't give you internet. The
+cheapest real data test is **nadanada $0.99**. See
+[nr7101/NR7101-ZERO-TO-DATA.md](nr7101/NR7101-ZERO-TO-DATA.md) §Stage 4
+for the full profile-source table. The
 profile download + enable path is **proven end-to-end on hardware**
 (nadanada, 2026-10-23); the silent.link payment→activation flow is automated
 and its audit is linked below.
@@ -13,6 +29,32 @@ able to provision the latest OpenWrt and get silentlink/nadanada working on a
 9esim using only the card reader in the nr7101" — this is the map. Everything
 below cites the exact commits that were tested and separates them from
 improvements that landed since and are still pending hardware re-validation.
+
+## Gate 0 — card state, BEFORE anything else (2026-11-24)
+
+**Species lesson (paid for with a lost profile):** when a modem dies
+mid-UIM-session, it can drive VALID destructive profile operations on the
+way down — during a 2026-11 incident the dying modem executed three ES10c
+DeleteProfile ops through the still-open session, and the seated eUICC
+carried them out. The paid profile was lost conclusively (single-use
+activation code consumed; SGP.22 has no un-delete). The card itself
+survived HEALTHY (ISD-R, crypto, and cert chain all fine afterward).
+
+What this means for you:
+
+1. **Diff the card state before and after every session** — profile map
+   vs expectation (`lpac profile list` / `wwandctl sims`). A silent
+   profile-store wipe is a real failure mode and diffing is the only
+   detector.
+2. **Never seat an eUICC in a modem that is not just-proven-stable**, and
+   never mid-experiment. An abnormal session termination is not
+   necessarily passive — the card may execute whatever the dying modem
+   sends.
+3. **A wiped card is not a dead card.** "No profiles / placeholder ICCID"
+   after an incident is consistent with a fully healthy ISD-R; recovery is
+   re-provisioning (activation code), not card repair.
+4. Species-level card-state gate: [MODEM-AS-READER-PLAYBOOK.md](MODEM-AS-READER-PLAYBOOK.md)
+   §"Universal gates" gate 0 — run it first on every card, every time.
 
 ## The chain
 
@@ -25,9 +67,23 @@ improvements that landed since and are still pending hardware re-validation.
     9eSIM (ECP3 eUICC) ◄──── AT+CSIM ◄──── modem AT tty (/dev/ttyUSBx)
     seated in the NR7101 modem              OpenWrt (built by conwrt)
 
-## Transport decision — SSH now, on-device Rust later
+## Transport decision — on-device lpac (at_csim) now; ssh:// was 24.10-era and is REMOVED
 
-**Chosen (2026-10-24): `ssh://` exec transport** (ifd-modemifd v3.5, PR #22,
+**CURRENT (2026-11-20+): on-device `lpac` with `LPAC_APDU=at_csim`** —
+lpac runs ON the router, driving the modem's own AT tty directly. No
+host-side relay, no stty, no socat, no network in the card path. The
+HTTP leg (SM-DP+ download) uses the esim-http-relay (lpac
+`LPAC_HTTP=stdio` piped through an interneted host) when the router has
+no data of its own. Full matrix: conwrt-bench `docs/nr7101/REMOTE-ESIM-TOOLBOX.md`.
+
+> **The `ssh://` transport below is 24.10-era and BROKEN on 25.12.x**
+> (#856): the busybox relay requires `stty` (absent on 25.12.x default
+> images — the tty stays canonical+echo, producing AT ERROR storms),
+> `timeout` (absent — no watchdog), and the docs' `opkg` snippets
+> predate the apk era. The section is kept for the historical record
+> and for 24.10.x units that still carry the applet.
+
+**Historical: `ssh://` exec transport** (ifd-modemifd v3.5, PR #22,
 `a02d669`). The driver opens a BatchMode, host-key-pinned dropbear session
 and execs a busybox relay (`stty -F <tty> raw -echo; exec 3<><tty>;
 cat <&3 & exec cat >&3`) that owns the modem AT tty directly.
@@ -46,6 +102,19 @@ multiplexing — keep exactly one reader open); a new SSH handshake per
 reconnect (fine at pcscd cadence); the pinned `/dev/ttyUSBx` can go stale
 when the modem shuffles ports (re-pin or probe after modem resets — the
 port-shuffle finding is in ifd-modemifd's README).
+
+> **25.12.x note (2026-11-26): the APDU and HTTP legs can be split.** `lpac`'s
+> APDU driver and HTTP driver are independent, so a router with **no WAN** can
+> still provision: keep `LPAC_APDU=at` on the router against the local tty
+> (fast), and set `LPAC_HTTP=stdio` so only the HTTPS bodies are relayed to a
+> host that has internet. `driver/http/stdio.c` is always compiled in and
+> speaks a small JSON protocol, so the AT-only static build already contains
+> it — no curl, no NAT, no fleet uplink, and the router's wrong clock stops
+> mattering because TLS terminates on the host. Do **not** tunnel the APDU
+> instead: a profile transfer is hundreds of APDUs at the modem's 8 s dwell and
+> will not finish over an ssh pty. Detail and the relay driver:
+> `docs/NR7101-HANDOVER-2026-11-26.md`; the hang that makes transport choice
+> urgent is issue #862.
 
 **The destination: run it all on the router.** The end state is pcscd +
 ifd-modemifd on the NR7101 itself, opening `/dev/ttyUSBx` directly — no
@@ -152,8 +221,12 @@ conformance tests, the sacrificial-SIM suite + `validate.sh` split (Class-A
 zero-risk vs eSIM-provisioning gate), release-gate docs, silentlink-lib
 bench-gap audit.
 
-## Current bench state / known gaps (2026-10-24)
+## Current bench state / known gaps
 
+- **(2026-11-24) Card-state discipline is Gate 0 above** — the specimen
+  card's profile store was wiped by modem-driven deletes during a modem
+  death (paid profile lost; card healthy and since re-proven end-to-end).
+  The items below this line are the 2026-10-24 record, kept for history.
 - The NR7101's AT bridge is **down right now** (unit was reconfigured during
   unrelated failover testing; no socat service running). Step 2 restores it.
 - Dual-SIM slot switch command for this RG502Q-EA firmware: identify via
