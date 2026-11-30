@@ -9,7 +9,8 @@ from typing import Any, Callable
 from urllib.request import urlretrieve
 
 from flash.context import sha256_file as _sha256_file
-from profile.ops import BlankLine, Comment, Op, ServiceAction, ShellCommand, UciAdd, UciAddList, UciCommit, UciSet, render_shell
+from profile.ops import BlankLine, Comment, Op, ServiceAction, ShellCommand, UciAddList, UciCommit, UciSet, render_shell
+from shell_safe import interface_name
 
 from . import ParamDef, UseCase, register
 
@@ -44,13 +45,17 @@ def resolve_ipk_gh(
         dest = os.path.join(os.environ.get("TMPDIR", "/tmp"), "conwrt-tollgate")
     os.makedirs(dest, exist_ok=True)
 
-    run_query = (
-        f"gh run list --repo {_REPO} --workflow {_WORKFLOW!r}"
-        f" --branch main --status success --limit 50"
-        f" --json databaseId,runNumber,headSha --jq '.[]'"
-    )
+    # argv form, never shell=True: every argument is a literal or an
+    # API-validated value — the old shell-string + !r quoting was an
+    # injection surface through param-sourced `dest` (audit A3, the
+    # mwan3/#448 class on the host side)
+    run_query = [
+        "gh", "run", "list", "--repo", _REPO, "--workflow", _WORKFLOW,
+        "--branch", "main", "--status", "success", "--limit", "50",
+        "--json", "databaseId,runNumber,headSha", "--jq", ".[]",
+    ]
 
-    result = subprocess.run(run_query, shell=True, capture_output=True, text=True, check=True)
+    result = subprocess.run(run_query, capture_output=True, text=True, check=True)
     runs = json.loads(result.stdout)
 
     # Match by CI run number or by commit hash
@@ -70,11 +75,11 @@ def resolve_ipk_gh(
     run_number = run_info["runNumber"]
     short_sha = run_info["headSha"][:7]
 
-    art_cmd = (
-        f"gh run view {run_id} --repo {_REPO} --json artifacts"
-        f" --jq '.artifacts[].name'"
-    )
-    art_result = subprocess.run(art_cmd, shell=True, capture_output=True, text=True, check=True)
+    art_cmd = [
+        "gh", "run", "view", str(run_id), "--repo", _REPO,
+        "--json", "artifacts", "--jq", ".artifacts[].name",
+    ]
+    art_result = subprocess.run(art_cmd, capture_output=True, text=True, check=True)
     artifact_names = art_result.stdout.strip().splitlines()
 
     target_name = f"_{arch}.ipk"
@@ -96,11 +101,11 @@ def resolve_ipk_gh(
     print(f"    commit:   {short_sha}")
     print(f"    artifact: {artifact_name}")
 
-    dl_cmd = (
-        f"gh run download {run_id} --repo {_REPO}"
-        f" -n {artifact_name!r} -D {dest!r}"
-    )
-    subprocess.run(dl_cmd, shell=True, check=True)
+    dl_cmd = [
+        "gh", "run", "download", str(run_id), "--repo", _REPO,
+        "-n", artifact_name, "-D", dest,
+    ]
+    subprocess.run(dl_cmd, check=True)
 
     ipk_path = os.path.join(dest, artifact_name)
     if not os.path.exists(ipk_path):
@@ -408,6 +413,13 @@ def _derive_price_sats_per_mib(
 
 
 def _resolve_params(params: dict[str, Any]) -> dict[str, Any]:
+    # hotplug_interface is interpolated into the printf-installed ifup
+    # script's double-quoted test — a `$(...)`/backtick value would
+    # execute on the ROUTER at ifup time (pbr-class injection; gated
+    # with this port's Rust twin, plan.rs TollgateProfile::validate).
+    hotplug_interface = interface_name(
+        str(params.get("hotplug_interface", "wwan")), "hotplug_interface"
+    )
     return {
         "mint_url": str(params.get("mint_url", "")),
         "lightning_address": str(params.get("lightning_address", "")),
@@ -417,7 +429,7 @@ def _resolve_params(params: dict[str, Any]) -> dict[str, Any]:
         "clientid": str(params.get("clientid", "mac")),
         "allow_lan_ssh": bool(params.get("allow_lan_ssh", False)),
         "install_hotplug": params.get("install_hotplug", True),
-        "hotplug_interface": str(params.get("hotplug_interface", "wwan")),
+        "hotplug_interface": hotplug_interface,
         "price_sats_per_mib": int(params.get("price_sats_per_mib", 0)),
         "upstream_usd_per_gb": float(params.get("upstream_usd_per_gb", 0.0)),
         "markup": float(params.get("markup", 2.0)),
@@ -432,6 +444,13 @@ _HOTPLUG_SCRIPT = """\
 logger -t tollgate-hotplug "{iface} up \\u2014 restarting tollgate"
 /etc/init.d/tollgate-wrt restart &
 """
+
+
+def _users_to_router_rules(allow_lan_ssh: bool) -> list[str]:
+    rules = ["allow tcp port 2121", "allow tcp port 2050"]
+    if allow_lan_ssh:
+        rules.append("allow tcp port 22")
+    return rules
 
 
 def _build_tollgate_ops(params: dict[str, Any]) -> list[Op]:
@@ -461,13 +480,16 @@ def _build_tollgate_ops(params: dict[str, Any]) -> list[Op]:
     if nds_values:
         ops.append(UciSet(config="nodogsplash", section="@nodogsplash[0]", values=nds_values))
 
-    ops.append(UciAddList(config="nodogsplash", section="@nodogsplash[0]",
-                          option="users_to_router", value="allow tcp port 2121"))
-    ops.append(UciAddList(config="nodogsplash", section="@nodogsplash[0]",
-                          option="users_to_router", value="allow tcp port 2050"))
-    if allow_lan_ssh:
+    # Idempotent re-configure (fixed with this port): del_list before
+    # add_list — plain add_list accumulated duplicate allow rules on
+    # every re-run (the doh/nodns del_list-then-add precedent).
+    for port_rule in _users_to_router_rules(allow_lan_ssh):
+        ops.append(ShellCommand(
+            command=f"uci -q del_list nodogsplash.@nodogsplash[0].users_to_router='{port_rule}' "
+                    f"2>/dev/null || true"
+        ))
         ops.append(UciAddList(config="nodogsplash", section="@nodogsplash[0]",
-                              option="users_to_router", value="allow tcp port 22"))
+                              option="users_to_router", value=port_rule))
     ops.append(UciCommit(config="nodogsplash"))
     ops.append(ServiceAction(name="nodogsplash", action="enable"))
     ops.append(ServiceAction(name="nodogsplash", action="restart"))
@@ -494,7 +516,11 @@ def _build_tollgate_ops(params: dict[str, Any]) -> list[Op]:
             values["lightning_address"] = lightning_address
         if price_per_minute != 1:
             values["price_per_minute"] = str(price_per_minute)
-        ops.append(UciAdd(config="tollgate", type="tollgate", values=values))
+        # Named section (fixed with this port): the 1.x `uci add tollgate
+        # tollgate` created an ANONYMOUS section — every re-configure run
+        # appended another tollgate section instead of replacing.
+        ops.append(ShellCommand("uci set tollgate.payment=tollgate"))
+        ops.append(UciSet(config="tollgate", section="payment", values=values))
         ops.append(UciCommit(config="tollgate"))
 
     pricing = _derive_price_sats_per_mib(
