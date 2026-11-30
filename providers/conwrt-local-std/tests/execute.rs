@@ -69,7 +69,8 @@ async fn apply_runs_whole_script_then_verifies() {
     let plan = plan();
     let script = render_apply_script(&plan);
     fixture.set_exec_response(&script, 0, "conwrt-plan-applied\n");
-    fixture.set_exec_response(&check(&plan, "rate").command, 0, "ok\n");
+    fixture.set_exec_response(&check(&plan, "download").command, 0, "ok\n");
+    fixture.set_exec_response(&check(&plan, "upload").command, 0, "ok\n");
     fixture.set_exec_response(
         &check(&plan, "qdisc").command,
         0,
@@ -86,8 +87,10 @@ async fn apply_runs_whole_script_then_verifies() {
         "verification: {:?}",
         outcome.verification
     );
-    assert_eq!(outcome.verification.len(), 3);
+    // 4 checks: download, upload (#127 upload-rate twin), qdisc, summary.
+    assert_eq!(outcome.verification.len(), 4);
     assert_eq!(outcome.verification[0].stdout, "ok");
+    assert_eq!(outcome.verification[1].stdout, "ok");
     drop(session);
 }
 
@@ -97,7 +100,8 @@ async fn failed_script_is_data_not_error_and_skips_verification() {
     let plan = plan();
     let script = render_apply_script(&plan);
     fixture.set_exec_response(&script, 1, "");
-    fixture.set_exec_response(&check(&plan, "rate").command, 0, "ok\n");
+    fixture.set_exec_response(&check(&plan, "download").command, 0, "ok\n");
+    fixture.set_exec_response(&check(&plan, "upload").command, 0, "ok\n");
 
     let session = connected(&fixture).await;
     let outcome = apply_plan(&session, &plan)
@@ -119,7 +123,8 @@ async fn verification_failure_is_reported_per_check() {
     let plan = plan();
     let script = render_apply_script(&plan);
     fixture.set_exec_response(&script, 0, "applied\n");
-    fixture.set_exec_response(&check(&plan, "rate").command, 0, "ok\n");
+    fixture.set_exec_response(&check(&plan, "download").command, 0, "ok\n");
+    fixture.set_exec_response(&check(&plan, "upload").command, 0, "ok\n");
     fixture.set_exec_response(
         &check(&plan, "qdisc").command,
         0,
@@ -137,7 +142,12 @@ async fn verification_failure_is_reported_per_check() {
         .iter()
         .find(|v| !v.passed)
         .expect("one failed check");
+    // the upload check is now second (#127); the qdisc check third
     assert_eq!(failed.description, "qdisc active on the shaped device");
+    assert_eq!(
+        outcome.verification[1].description,
+        "upload shaper rate persisted exactly"
+    );
     drop(session);
 }
 
@@ -240,6 +250,7 @@ fn apply_script_reverts_configs_committed_inside_shell_ops() {
             },
         ],
         verification: vec![],
+        warnings: Vec::new(),
     };
     let script = render_apply_script(&plan);
     let rev_net = script
@@ -282,6 +293,7 @@ fn network_restart_plan() -> conwrt_core::plan::Plan {
             command: "cat /tmp/deadman-probe".into(),
             expect_contains: "applied".into(),
         }],
+        warnings: Vec::new(),
     }
 }
 
@@ -460,6 +472,7 @@ fn deadman_armed_for_shell_embedded_network_restart() {
             command: "uci commit network; /etc/init.d/network restart".into(),
         }],
         verification: vec![],
+        warnings: Vec::new(),
     };
     let script = render_apply_script(&plan);
     assert!(
@@ -531,6 +544,7 @@ fn deadman_revert_restarts_services_of_touched_configs() {
             },
         ],
         verification: vec![],
+        warnings: Vec::new(),
     };
     let script = render_apply_script(&plan);
     let parts: Vec<&str> = script.split("CONWRT_DM_EOF").collect();
@@ -598,6 +612,7 @@ fn deadman_records_absent_configs_and_revert_deletes_them() {
             },
         ],
         verification: vec![],
+        warnings: Vec::new(),
     };
     let script = render_apply_script(&plan);
     assert!(

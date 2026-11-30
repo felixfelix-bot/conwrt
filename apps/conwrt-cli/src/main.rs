@@ -3,7 +3,7 @@
 //! Thin frontend over the conwrt engine (ADR-0008). M1 surface is
 //! deliberately read-only and mock-backed:
 //!
-//! - `conwrt models validate` — validate the shared `models/*.json` corpus
+//! - `conwrt models` — validate the shared `models/*.json` corpus
 //!   (parity with `make validate-models`).
 //! - `conwrt identify --mac …` — OUI-prefix model identification.
 //! - `conwrt probe --scenario …` — run the diagnostic workflow against a
@@ -20,11 +20,15 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use conwrt_core::mock::{MockProber, NamedScenario};
 use conwrt_core::plan::{
-    AdguardProfile, AutoSqmProfile, CashuVpnClientProfile, DohProfile, GuestWifiProfile,
-    MptcpBondingProfile, Mwan3Profile, NodnsProfile, OpenClashProfile, PbrProfile,
-    RescueWatchdogProfile, SqmProfile, SshHardeningProfile, SslProfile, TravelmateProfile,
-    VpnNordvpnOpenvpnProfile, VpnNordvpnProfile, VpnPiaOpenvpnProfile, VpnPiaProfile,
-    WireguardClientProfile, WireguardServerProfile,
+    AdguardProfile, ApNostrIdProfile, AutoSqmProfile, CashuVpnClientProfile,
+    ConfigurationWizzardProfile, DdnsProfile, DohProfile, FipsBluetoothRfcommProfile,
+    GuestWifiProfile, IotProfile, Ipv6WanProfile, MptcpBondingProfile, Mwan3Profile, NodnsProfile,
+    OpenClashProfile, OpenPerfClientProfile, OpenPerfServerProfile, PbrProfile,
+    RescueWatchdogProfile, SqmProfile, SshHardeningProfile, SslProfile, TollgateProfile,
+    TollgateSecurityProfile, TravelmateProfile, VpnIvpnProfile, VpnMullvadProfile, VpnNodeProfile,
+    VpnNordvpnIke2Profile, VpnNordvpnOpenvpnProfile, VpnNordvpnProfile, VpnOpenvpnProfile,
+    VpnPiaOpenvpnProfile, VpnPiaProfile, VpnSurfsharkProfile, WireguardClientProfile,
+    WireguardServerProfile,
 };
 use conwrt_core::ssh::{HostKeyView, TrustMode, TrustStore};
 use conwrt_core::{DeviceState, Profile, confirm, diagnose, plan_profile};
@@ -65,6 +69,24 @@ enum Command {
     /// List or dump /dev/mtd partitions over serial (Rust port of
     /// scripts/serial-backup.py).
 
+    /// Bench rescue: classify the console state of a wedged/dark box and
+    /// run the action ladder (field-validated 2026-10-23): U-Boot prompt ->
+    /// `reset` (remote reboot); livelock -> BREAK+b probe (shallow recovers,
+    /// deep ignores); pre-U-Boot stall / silence -> report needs-mains.
+    BenchRescue {
+        /// Serial port spec (/dev path or tcp://HOST:PORT).
+        #[arg(long)]
+        port: String,
+        /// Baud rate.
+        #[arg(long, default_value_t = 115200)]
+        baud: u32,
+        /// Seconds to watch before each classification.
+        #[arg(long, default_value_t = 10)]
+        watch_secs: u32,
+        /// Number of classify-act cycles (default 1 = single verdict).
+        #[arg(long, default_value_t = 1)]
+        cycles: u32,
+    },
     /// Detect the likely baud rate of a serial console: opens the port at
     /// each candidate rate, scores received data (ComScope/baudowl
     /// scoring; Rust port of scripts/serial_baud.py).
@@ -282,6 +304,50 @@ enum Command {
         #[command(subcommand)]
         command: CacheCommand,
     },
+    /// Prepare an AP391x CFG1 block for the two-stage no-serial flash.
+    /// DRY-RUN by default. Field-validated on ap3915i-3893 (2026-11-18..23).
+    FlashAp391x {
+        /// Path to the stock CFG1 block backup (64 KiB, from the device).
+        #[arg(long)]
+        cfg1_backup: PathBuf,
+        /// TFTP server IP (serverip env var).
+        #[arg(long)]
+        tftp_server: String,
+        /// Temporary IP for the AP during TFTP boot (ipaddr env var).
+        #[arg(long)]
+        ap_ip: String,
+        /// Stage 1 (flash from stock) or final (OpenWrt permanent).
+        #[arg(long, default_value = "final")]
+        stage: String,
+        /// Write the prepared block to this file.
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// Derive deterministic per-device fleet identity (replaces
+    /// `scripts/fleet_secrets.py`): hostname, SSID, and root/wifi
+    /// passwords for BOTH derivation versions — v1 (frozen, byte-
+    /// compatible with the on-device BusyBox pipeline) and v2 (HKDF,
+    /// RFC 5869; conwrt-core::identity is the canonical implementation).
+    FleetDerive {
+        /// Device MAC (`aa:bb:cc:dd:ee:ff` or already-stripped).
+        #[arg(long)]
+        mac: String,
+        /// Fleet salt (8-128 chars of [A-Za-z0-9_-]).
+        #[arg(long)]
+        salt: String,
+        /// Derived-password length in hex characters (8..=32).
+        #[arg(long, default_value_t = 20)]
+        length: u32,
+        /// Hostname prefix (also the SSID prefix unless --ssid-prefix).
+        #[arg(long, default_value = "fleet")]
+        hostname_prefix: String,
+        /// SSID prefix override (default: the hostname prefix).
+        #[arg(long)]
+        ssid_prefix: Option<String>,
+        /// Wifi domain name (v1 derivation input; default "fleet").
+        #[arg(long, default_value = "fleet")]
+        network: String,
+    },
     /// Source the vanilla OpenWrt image for a model from
     /// downloads.openwrt.org: resolve release/flavour through the
     /// precedence chains (CLI > env > model > default), fetch the
@@ -384,6 +450,20 @@ enum Command {
         /// every ZyXEL bootloader in its listen window on the segment.
         #[arg(long)]
         confirm_specimen: bool,
+        /// Run every payload gate (magic/model/pacing/mutex) and exit
+        /// 0 without sending — the pre-flight dogfood mode (#847).
+        #[arg(long)]
+        validate: bool,
+        /// Expected RAS model-ID field (hex, e.g. 7101 for NR7101).
+        /// Refuses before multicast what the bootloader's flash-commit
+        /// gate would refuse after receiving ("Wrong Model ID!!").
+        #[arg(long)]
+        expect_model: Option<String>,
+        /// Attest that a non-RAS payload is deliberate (raw research
+        /// images). Without it, kernel-slot sends must carry the ZyXEL
+        /// RAS magic.
+        #[arg(long)]
+        allow_raw: bool,
     },
     /// Dark-watch: watch a dark/flapping target over time and classify WHY
     /// it is dark (boot loop with cycle period / hung after boot / silent /
@@ -509,12 +589,15 @@ impl ScenarioChoice {
 enum ProfileChoice {
     Sqm,
     Doh,
+    Ipv6Wan,
+    Ddns,
     SshHardening,
     Adguard,
     RescueWatchdog,
     WireguardClient,
     WireguardServer,
     GuestWifi,
+    Iot,
     Travelmate,
     Pbr,
     Mwan3,
@@ -536,6 +619,20 @@ enum ProfileChoice {
     /// 1.x preset name (kebab by default).
     VpnPia,
     MptcpBonding,
+    /// 1.x preset name (kebab by default).
+    ApNostrId,
+    Tollgate,
+    TollgateSecurity,
+    VpnOpenvpn,
+    VpnSurfshark,
+    VpnIvpn,
+    VpnMullvad,
+    VpnNode,
+    VpnNordvpnIke2,
+    OpenPerfClient,
+    OpenPerfServer,
+    ConfigurationWizzard,
+    FipsBluetoothRfcomm,
 }
 
 /// Profile selection + per-profile parameters, shared by `apply` and
@@ -562,6 +659,42 @@ struct ProfileArgs {
     /// wireguard-server UDP listen port.
     #[arg(long)]
     listen_port: Option<u16>,
+    /// iot: fixed subnet a.b.c.d/24
+    #[arg(long)]
+    iot_subnet: Option<String>,
+    /// iot: allow iot->wan forwarding
+    #[arg(long)]
+    iot_wan_access: Option<bool>,
+    /// ipv6-wan: requested delegated prefix length
+    #[arg(long)]
+    v6_reqprefix: Option<String>,
+    /// ipv6-wan: stable ULA /64 (default: keep or derive from MAC)
+    #[arg(long)]
+    v6_ula_prefix: Option<String>,
+    /// ipv6-wan: NAT66 masquerade on the wan zone
+    #[arg(long, default_value_t = true)]
+    v6_masq6: bool,
+    /// ipv6-wan: LAN prefix assignment size
+    #[arg(long)]
+    v6_lan_assign: Option<String>,
+    /// ddns: FQDN to keep updated
+    #[arg(long)]
+    ddns_domain: Option<String>,
+    /// ddns: account username
+    #[arg(long)]
+    ddns_username: Option<String>,
+    /// ddns: account password / API token
+    #[arg(long)]
+    ddns_password: Option<String>,
+    /// ddns: custom-provider update URL (https only)
+    #[arg(long)]
+    ddns_update_url: Option<String>,
+    /// ddns: IP check interval, seconds
+    #[arg(long)]
+    ddns_check_interval: Option<u32>,
+    /// ddns: forced update interval, seconds
+    #[arg(long)]
+    ddns_force_interval: Option<u32>,
     /// ssh-hardening: idle disconnect timeout in seconds.
     #[arg(long)]
     idle_timeout: Option<u32>,
@@ -790,6 +923,177 @@ struct ProfileArgs {
     /// mptcp-bonding: client UUID from `bsbf-add-client` on the VPS.
     #[arg(long)]
     mptcp_uuid: Option<String>,
+    /// ap-nostr-id: pre-generated npub (bech32, `npub1…`; generate
+    /// host-side — the planner does not generate keys).
+    #[arg(long)]
+    ap_nostr_npub: Option<String>,
+    /// ap-nostr-id: pre-generated nsec (bech32, `nsec1…`), paired with npub.
+    #[arg(long)]
+    ap_nostr_nsec: Option<String>,
+    /// tollgate: nodogsplash gateway name shown to clients.
+    #[arg(long)]
+    tollgate_gateway_name: Option<String>,
+    /// tollgate: nodogsplash gateway domain.
+    #[arg(long)]
+    tollgate_gateway_domain: Option<String>,
+    /// tollgate: client identification (mac, token, ip; default mac).
+    #[arg(long)]
+    tollgate_clientid: Option<String>,
+    /// tollgate: expose SSH (tcp 22) to pre-auth portal clients.
+    #[arg(long)]
+    tollgate_allow_lan_ssh: bool,
+    /// tollgate: opt OUT of the WiFi-STA ifup restart hook.
+    #[arg(long)]
+    tollgate_no_hotplug: bool,
+    /// tollgate: interface whose ifup restarts tollgate-wrt (default wwan).
+    #[arg(long)]
+    tollgate_hotplug_interface: Option<String>,
+    /// tollgate: Cashu mint URL.
+    #[arg(long)]
+    tollgate_mint_url: Option<String>,
+    /// tollgate: Lightning address for payouts.
+    #[arg(long)]
+    tollgate_lightning_address: Option<String>,
+    /// tollgate: price in sats per minute (rendered when != 1).
+    #[arg(long)]
+    tollgate_price_per_minute: Option<u32>,
+    /// tollgate: direct byte price in sats/MiB (0 = derive).
+    #[arg(long)]
+    tollgate_price_sats_per_mib: Option<u32>,
+    /// tollgate: upstream cost USD/GB for derivation (decimal).
+    #[arg(long)]
+    tollgate_upstream_usd_per_gb: Option<String>,
+    /// tollgate: cost multiplier for derivation (default 2.0).
+    #[arg(long)]
+    tollgate_markup: Option<String>,
+    /// tollgate: sats/USD for derivation (required when deriving —
+    /// the 2.x planner is I/O-free; pass the 1.x-resolved rate).
+    #[arg(long)]
+    tollgate_fx_sats_per_usd: Option<u32>,
+    /// vpn-openvpn: inline .ovpn configuration text (required).
+    #[arg(long)]
+    vpn_ovpn_config: Option<String>,
+    /// vpn-openvpn: VPN username (if the config requires it).
+    #[arg(long)]
+    vpn_ovpn_username: Option<String>,
+    /// vpn-openvpn: VPN password (if the config requires it).
+    #[arg(long)]
+    vpn_ovpn_password: Option<String>,
+    /// vpn-openvpn: transport protocol (udp default).
+    #[arg(long)]
+    vpn_ovpn_proto: Option<String>,
+    /// vpn-openvpn: opt OUT of the kill switch (default on).
+    #[arg(long)]
+    vpn_ovpn_no_kill_switch: bool,
+    /// vpn-surfshark: service username (dashboard > Manual setup).
+    #[arg(long)]
+    surfshark_username: Option<String>,
+    /// vpn-surfshark: service password.
+    #[arg(long)]
+    surfshark_password: Option<String>,
+    /// vpn-surfshark: country filter for server selection (default first).
+    #[arg(long)]
+    surfshark_country: Option<String>,
+    /// vpn-surfshark: upstream gateway IP for the endpoint route (required).
+    #[arg(long)]
+    surfshark_gateway: Option<String>,
+    /// vpn-surfshark: upstream interface (default wwan).
+    #[arg(long)]
+    surfshark_iface: Option<String>,
+    /// vpn-surfshark: opt OUT of the kill switch (default on).
+    #[arg(long)]
+    surfshark_no_kill_switch: bool,
+    /// vpn-ivpn: IVPN account ID (e.g. ivpn-xxxxx; required).
+    #[arg(long)]
+    ivpn_account_id: Option<String>,
+    /// vpn-ivpn: upstream gateway IP for the endpoint route (required).
+    #[arg(long)]
+    ivpn_gateway: Option<String>,
+    /// vpn-ivpn: upstream interface (default wwan).
+    #[arg(long)]
+    ivpn_iface: Option<String>,
+    /// vpn-ivpn: opt OUT of the kill switch (default on).
+    #[arg(long)]
+    ivpn_no_kill_switch: bool,
+    /// vpn-mullvad: account token (required).
+    #[arg(long)]
+    mullvad_account_token: Option<String>,
+    /// vpn-mullvad: 2-letter country filter (default first server).
+    #[arg(long)]
+    mullvad_country: Option<String>,
+    /// vpn-mullvad: upstream gateway IP for the endpoint route (required).
+    #[arg(long)]
+    mullvad_gateway: Option<String>,
+    /// vpn-mullvad: upstream interface (default wwan).
+    #[arg(long)]
+    mullvad_iface: Option<String>,
+    /// vpn-mullvad: opt OUT of the kill switch (default on).
+    #[arg(long)]
+    mullvad_no_kill_switch: bool,
+    /// vpn-node: operator Nostr nsec (hex or nsec1…; required).
+    #[arg(long)]
+    node_nsec: Option<String>,
+    /// vpn-node: Nostr listing d-tag (default vpn-node).
+    #[arg(long)]
+    node_d_tag: Option<String>,
+    /// vpn-node: listing title.
+    #[arg(long)]
+    node_title: Option<String>,
+    /// vpn-node: public hostname or IP (required).
+    #[arg(long)]
+    node_endpoint_host: Option<String>,
+    /// vpn-node: WireGuard UDP port for the listing.
+    #[arg(long)]
+    node_endpoint_port: Option<u16>,
+    /// vpn-node: ISO country code for the region tag.
+    #[arg(long)]
+    node_country: Option<String>,
+    /// vpn-node: price in sats.
+    #[arg(long)]
+    node_price_amount: Option<u32>,
+    /// vpn-node: price unit (hour/day/week/month).
+    #[arg(long)]
+    node_price_unit: Option<String>,
+    /// vpn-node: comma-separated wss:// relay URLs.
+    #[arg(long)]
+    node_relays: Option<String>,
+    /// vpn-node: listing description.
+    #[arg(long)]
+    node_content: Option<String>,
+    /// vpn-node: path to the nak binary.
+    #[arg(long)]
+    node_nak_path: Option<String>,
+    /// vpn-nordvpn-ikev2: EAP service username (resolved from access
+    /// token at build time; the 2.x purity path).
+    #[arg(long)]
+    ike2_username: Option<String>,
+    /// vpn-nordvpn-ikev2: EAP service password.
+    #[arg(long)]
+    ike2_password: Option<String>,
+    /// vpn-nordvpn-ikev2: server IPv4 (swanctl remote_addrs).
+    #[arg(long)]
+    ike2_station: Option<String>,
+    /// vpn-nordvpn-ikev2: server hostname (display only).
+    #[arg(long)]
+    ike2_hostname: Option<String>,
+    /// vpn-nordvpn-ikev2: opt OUT of EIP-93 hw accel (default on).
+    #[arg(long)]
+    ike2_no_hw_accel: bool,
+    /// vpn-nordvpn-ikev2: opt OUT of the kill switch (default on).
+    #[arg(long)]
+    ike2_no_kill_switch: bool,
+    /// vpn-nordvpn-ikev2: opt OUT of management from the VPN zone.
+    #[arg(long)]
+    ike2_no_management: bool,
+    /// openperf-client: SSID to scan for (default openperf).
+    #[arg(long)]
+    perf_client_ssid: Option<String>,
+    /// openperf-server: management SSID to broadcast.
+    #[arg(long)]
+    perf_server_ssid: Option<String>,
+    /// openperf-server: JSON-RPC TCP port (default 7777).
+    #[arg(long)]
+    perf_server_port: Option<u16>,
     /// pbr: LAN interface counted as local traffic (default `lan`).
     #[arg(long)]
     pbr_lan: Option<String>,
@@ -965,6 +1269,61 @@ enum AgentCommand {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
+        Command::BenchRescue {
+            port,
+            baud,
+            watch_secs,
+            cycles,
+        } => {
+            use conwrt_serial::io::{ConsoleIo, SerialPortIo};
+            use conwrt_serial::rescue::{RescueAction, action_for, classify};
+            use std::time::Duration;
+
+            let mut io = match SerialPortIo::open(&port, baud, Duration::from_millis(200)) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("conwrt: open {port}: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            for cycle in 0..cycles.max(1) {
+                let _ = cycle;
+                // drain-then-watch: collect fresh bytes for the window
+                let mut buf = vec![0u8; 8192];
+                let mut tail = Vec::new();
+                let deadline = std::time::Instant::now() + Duration::from_secs(watch_secs as u64);
+                while std::time::Instant::now() < deadline {
+                    match ConsoleIo::read(&mut io, &mut buf) {
+                        Ok(0) | Err(_) => {}
+                        Ok(n) => tail.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let text = String::from_utf8_lossy(&tail).into_owned();
+                let state = classify(&text);
+                match action_for(&state) {
+                    RescueAction::Wait => {
+                        println!("state: {state:?} — progressing, wait");
+                        continue;
+                    }
+                    RescueAction::SendReset => {
+                        println!("state: {state:?} — sending U-Boot reset");
+                        let _ = io.write_all_bytes(b"reset\r");
+                    }
+                    RescueAction::ProbeBreakRecover => {
+                        println!("state: {state:?} — BREAK+b probe");
+                        use conwrt_serial::recovery::BreakIo;
+                        let _ = io.send_break_for(Duration::from_millis(300));
+                        let _ = io.write_all_bytes(b"b");
+                    }
+                    RescueAction::NeedsMains { why } => {
+                        eprintln!("state: {state:?} — NEEDS MAINS: {why}");
+                        return ExitCode::from(3);
+                    }
+                }
+            }
+            println!("cycles complete");
+            ExitCode::SUCCESS
+        }
         Command::SerialBaud { port, listen_secs } => {
             use conwrt_serial::baud::{COMMON_BAUDS, score_baud_data};
             use conwrt_serial::io::open_port;
@@ -1219,6 +1578,28 @@ fn main() -> ExitCode {
         Command::Agent { command } => cmd_agent(command),
         Command::Maas { command } => cmd_maas(command),
         Command::Cache { command } => cmd_cache(command),
+        Command::FlashAp391x {
+            cfg1_backup,
+            tftp_server,
+            ap_ip,
+            stage,
+            output,
+        } => flash_ap391x(&cfg1_backup, &tftp_server, &ap_ip, &stage, output),
+        Command::FleetDerive {
+            mac,
+            salt,
+            length,
+            hostname_prefix,
+            ssid_prefix,
+            network,
+        } => cmd_fleet_derive(&FleetDeriveArgs {
+            mac: &mac,
+            salt: &salt,
+            length: length as usize,
+            hostname_prefix: &hostname_prefix,
+            ssid_prefix: ssid_prefix.as_deref(),
+            network: &network,
+        }),
         Command::SourceImage {
             model_id,
             release,
@@ -1281,6 +1662,9 @@ fn main() -> ExitCode {
             group,
             port,
             confirm_specimen,
+            allow_raw,
+            validate,
+            expect_model,
         } => zycast::run(zycast::ZycastArgs {
             image,
             interface,
@@ -1290,6 +1674,9 @@ fn main() -> ExitCode {
             group,
             port,
             confirm_specimen,
+            allow_raw,
+            validate,
+            expect_model,
         }),
         Command::DarkWatch {
             ip,
@@ -1540,6 +1927,9 @@ fn cmd_plan(
     match plan_profile(&diagnosis.state, &model, &profile) {
         Ok(plan) => {
             println!("plan:     {} → model {}", plan.profile_id, plan.model_id);
+            for warning in &plan.warnings {
+                eprintln!("⚠ WARNING: {warning}");
+            }
             println!(
                 "state:    {} (confirmed OpenWrt identity)",
                 diagnosis.state.as_str()
@@ -1613,7 +2003,12 @@ fn cmd_fingerprint(
     };
     let kh_path = FileTrustStore::default_path();
     let mut store = FileTrustStore::new(kh_path.clone());
-    let known_before = store.entries(&target.addr);
+    // Fail closed on store errors (Codex P1 on #207): an unreadable or
+    // corrupt known-hosts store must abort, never degrade to first-use.
+    let known_before = store.entries(&target.addr).unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        std::process::exit(2);
+    });
     let session = match runtime.block_on(connect(
         &target,
         &mut store,
@@ -1673,7 +2068,12 @@ fn cmd_fingerprint(
 }
 fn store_forget(addr: &str) {
     use conwrt_core::ssh::TrustStore;
-    FileTrustStore::new(FileTrustStore::default_path()).forget(addr);
+    // The relearn hatch is operator-visible by contract — a failed
+    // forget must be visible too, not a silent no-op (Codex P1 on #207).
+    if let Err(e) = FileTrustStore::new(FileTrustStore::default_path()).forget(addr) {
+        eprintln!("error: relearn failed: {e}");
+        std::process::exit(2);
+    }
 }
 #[allow(clippy::too_many_arguments)] // ssh-target plumbing; grouped under one subcommand
 fn cmd_apply(
@@ -1729,7 +2129,12 @@ fn cmd_apply(
     };
     let kh_path = FileTrustStore::default_path();
     let mut store = FileTrustStore::new(kh_path.clone());
-    let known_before = store.entries(&target.addr);
+    // Fail closed on store errors (Codex P1 on #207): an unreadable or
+    // corrupt known-hosts store must abort, never degrade to first-use.
+    let known_before = store.entries(&target.addr).unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        std::process::exit(2);
+    });
     let session = match runtime.block_on(connect(
         &target,
         &mut store,
@@ -1777,13 +2182,24 @@ fn cmd_apply(
             return ExitCode::FAILURE;
         }
     }
-    let plan = match plan_profile(&confirmed, &model, &profile) {
+    let plan = match conwrt_core::plan_profile_for_device(
+        &confirmed,
+        &model,
+        &profile,
+        // the AUTHENTICATED release from the live fingerprint wins over
+        // the species-level model claim (a sysupgraded device under a
+        // stale model version is judged by what it actually runs)
+        report.release.as_ref().and_then(|r| r.release.as_deref()),
+    ) {
         Ok(plan) => plan,
         Err(reason) => {
             eprintln!("planning refused: {reason}");
             return ExitCode::FAILURE;
         }
     };
+    for warning in &plan.warnings {
+        eprintln!("⚠ WARNING: {warning}");
+    }
     println!(
         "# plan: {} ops, {} verification checks",
         plan.ops.len(),
@@ -1910,6 +2326,27 @@ fn build_profile(args: &ProfileArgs) -> Result<Profile, String> {
             provider: args.provider.clone().unwrap_or_else(|| "cloudflare".into()),
             listen_port: args.listen_port.unwrap_or(5053),
         })),
+        ProfileChoice::Ipv6Wan => Ok(Profile::Ipv6Wan(Ipv6WanProfile {
+            reqprefix: args.v6_reqprefix.clone().unwrap_or_else(|| "auto".into()),
+            ula_prefix: args.v6_ula_prefix.clone().unwrap_or_default(),
+            masq6: args.v6_masq6,
+            lan_ip6assign: args.v6_lan_assign.clone().unwrap_or_else(|| "64".into()),
+        })),
+        ProfileChoice::Ddns => {
+            let domain = args.ddns_domain.clone().unwrap_or_default();
+            if domain.is_empty() {
+                return Err("--ddns-domain is required for ddns".into());
+            }
+            Ok(Profile::Ddns(DdnsProfile {
+                provider: args.provider.clone().unwrap_or_else(|| "cloudflare".into()),
+                domain,
+                username: args.ddns_username.clone().unwrap_or_default(),
+                password: args.ddns_password.clone().unwrap_or_default(),
+                update_url: args.ddns_update_url.clone().unwrap_or_default(),
+                check_interval: args.ddns_check_interval.unwrap_or(300),
+                force_interval: args.ddns_force_interval.unwrap_or(2_592_000),
+            }))
+        }
         ProfileChoice::SshHardening => Ok(Profile::SshHardening(SshHardeningProfile {
             disable_password_auth: !args.password_auth,
             idle_timeout: args.idle_timeout.unwrap_or(300),
@@ -1961,6 +2398,31 @@ fn build_profile(args: &ProfileArgs) -> Result<Profile, String> {
             peer1_psk: args.peer1_psk.clone().unwrap_or_default(),
             ..WireguardServerProfile::default()
         })),
+        ProfileChoice::Iot => {
+            // Same foot-gun refusal as guest-wifi: a psk2/sae profile
+            // without a key renders fine and hostapd refuses to start.
+            let encryption = args.ap_encryption.clone().unwrap_or_else(|| "psk2".into());
+            let key = args.ap_key.clone().unwrap_or_default();
+            if key.is_empty() && encryption != "none" {
+                return Err(
+                    "iot requires --ap-key (IoT nets are never open; use --ap-encryption none explicitly for an open lab net)"
+                        .into(),
+                );
+            }
+            Ok(Profile::Iot(IotProfile {
+                ssid: args.ap_ssid.clone().unwrap_or_else(|| "IoT".into()),
+                key,
+                encryption,
+                band: args.ap_band.clone().unwrap_or_else(|| "2.4ghz".into()),
+                isolation: true,
+                network_name: "iot".into(),
+                subnet: args
+                    .iot_subnet
+                    .clone()
+                    .unwrap_or_else(|| "192.168.9.1/24".into()),
+                wan_access: args.iot_wan_access.unwrap_or(true),
+            }))
+        }
         ProfileChoice::GuestWifi => {
             // 1.x validate_ssid + WIFI_* choice gates fire at plan time;
             // the omitted-flag defaults are the valid 1.x defaults.
@@ -2203,6 +2665,128 @@ fn build_profile(args: &ProfileArgs) -> Result<Profile, String> {
                 uuid: args.mptcp_uuid.clone().unwrap_or_default(),
             }))
         }
+        ProfileChoice::ApNostrId => {
+            // both-or-neither + bech32 charset gates fire at plan time
+            // (ApNostrIdProfile::validate); no defaults — keys are
+            // generated host-side and passed in.
+            Ok(Profile::ApNostrId(ApNostrIdProfile {
+                npub: args.ap_nostr_npub.clone().unwrap_or_default(),
+                nsec: args.ap_nostr_nsec.clone().unwrap_or_default(),
+            }))
+        }
+        ProfileChoice::Tollgate => Ok(Profile::Tollgate(TollgateProfile {
+            gateway_name: args.tollgate_gateway_name.clone().unwrap_or_default(),
+            gateway_domain: args.tollgate_gateway_domain.clone().unwrap_or_default(),
+            clientid: args
+                .tollgate_clientid
+                .clone()
+                .unwrap_or_else(|| "mac".into()),
+            allow_lan_ssh: args.tollgate_allow_lan_ssh,
+            install_hotplug: !args.tollgate_no_hotplug,
+            hotplug_interface: args
+                .tollgate_hotplug_interface
+                .clone()
+                .unwrap_or_else(|| "wwan".into()),
+            mint_url: args.tollgate_mint_url.clone().unwrap_or_default(),
+            lightning_address: args.tollgate_lightning_address.clone().unwrap_or_default(),
+            price_per_minute: args.tollgate_price_per_minute.unwrap_or(1),
+            price_sats_per_mib: args.tollgate_price_sats_per_mib.unwrap_or(0),
+            upstream_usd_per_gb: args
+                .tollgate_upstream_usd_per_gb
+                .clone()
+                .unwrap_or_else(|| "0".into()),
+            markup: args.tollgate_markup.clone().unwrap_or_else(|| "2.0".into()),
+            fx_sats_per_usd: args.tollgate_fx_sats_per_usd.unwrap_or(0),
+        })),
+        ProfileChoice::TollgateSecurity => Ok(Profile::TollgateSecurity(TollgateSecurityProfile)),
+        ProfileChoice::VpnOpenvpn => Ok(Profile::VpnOpenvpn(VpnOpenvpnProfile {
+            // required-config gate fires at plan time (validate)
+            ovpn_config: args.vpn_ovpn_config.clone().unwrap_or_default(),
+            username: args.vpn_ovpn_username.clone().unwrap_or_default(),
+            password: args.vpn_ovpn_password.clone().unwrap_or_default(),
+            proto: args.vpn_ovpn_proto.clone().unwrap_or_else(|| "udp".into()),
+            kill_switch: !args.vpn_ovpn_no_kill_switch,
+        })),
+        ProfileChoice::VpnSurfshark => Ok(Profile::VpnSurfshark(VpnSurfsharkProfile {
+            // required-credential/gateway gates fire at plan time
+            username: args.surfshark_username.clone().unwrap_or_default(),
+            password: args.surfshark_password.clone().unwrap_or_default(),
+            country: args.surfshark_country.clone().unwrap_or_default(),
+            upstream_gateway: args.surfshark_gateway.clone().unwrap_or_default(),
+            upstream_iface: args
+                .surfshark_iface
+                .clone()
+                .unwrap_or_else(|| "wwan".into()),
+            kill_switch: !args.surfshark_no_kill_switch,
+        })),
+        ProfileChoice::VpnIvpn => Ok(Profile::VpnIvpn(VpnIvpnProfile {
+            account_id: args.ivpn_account_id.clone().unwrap_or_default(),
+            upstream_gateway: args.ivpn_gateway.clone().unwrap_or_default(),
+            upstream_iface: args.ivpn_iface.clone().unwrap_or_else(|| "wwan".into()),
+            kill_switch: !args.ivpn_no_kill_switch,
+        })),
+        ProfileChoice::VpnMullvad => Ok(Profile::VpnMullvad(VpnMullvadProfile {
+            account_token: args.mullvad_account_token.clone().unwrap_or_default(),
+            country: args.mullvad_country.clone().unwrap_or_default(),
+            upstream_gateway: args.mullvad_gateway.clone().unwrap_or_default(),
+            upstream_iface: args.mullvad_iface.clone().unwrap_or_else(|| "wwan".into()),
+            kill_switch: !args.mullvad_no_kill_switch,
+        })),
+        ProfileChoice::VpnNode => Ok(Profile::VpnNode(VpnNodeProfile {
+            // required gates (nsec/endpoint_host) fire at plan time
+            nsec: args.node_nsec.clone().unwrap_or_default(),
+            d_tag: args.node_d_tag.clone().unwrap_or_else(|| "vpn-node".into()),
+            title: args.node_title.clone().unwrap_or_else(|| "VPN Node".into()),
+            endpoint_host: args.node_endpoint_host.clone().unwrap_or_default(),
+            endpoint_port: args.node_endpoint_port.unwrap_or(51820),
+            country: args.node_country.clone().unwrap_or_else(|| "US".into()),
+            price_amount: args.node_price_amount.unwrap_or(50),
+            price_unit: args
+                .node_price_unit
+                .clone()
+                .unwrap_or_else(|| "hour".into()),
+            relays: args
+                .node_relays
+                .clone()
+                .unwrap_or_else(|| "wss://relay.damus.io,wss://relay.cashu.email".into()),
+            content: args
+                .node_content
+                .clone()
+                .unwrap_or_else(|| "VPN node. WireGuard. No logs.".into()),
+            nak_path: args
+                .node_nak_path
+                .clone()
+                .unwrap_or_else(|| "/usr/bin/nak".into()),
+        })),
+        ProfileChoice::VpnNordvpnIke2 => Ok(Profile::VpnNordvpnIke2(VpnNordvpnIke2Profile {
+            // required gates (username/password/station) fire at plan time
+            username: args.ike2_username.clone().unwrap_or_default(),
+            password: args.ike2_password.clone().unwrap_or_default(),
+            station: args.ike2_station.clone().unwrap_or_default(),
+            hostname: args.ike2_hostname.clone().unwrap_or_default(),
+            hw_accel: !args.ike2_no_hw_accel,
+            kill_switch: !args.ike2_no_kill_switch,
+            allow_management: !args.ike2_no_management,
+        })),
+        ProfileChoice::OpenPerfClient => Ok(Profile::OpenPerfClient(OpenPerfClientProfile {
+            mgmt_ssid: args
+                .perf_client_ssid
+                .clone()
+                .unwrap_or_else(|| "openperf".into()),
+        })),
+        ProfileChoice::OpenPerfServer => Ok(Profile::OpenPerfServer(OpenPerfServerProfile {
+            mgmt_ssid: args
+                .perf_server_ssid
+                .clone()
+                .unwrap_or_else(|| "openperf".into()),
+            port: args.perf_server_port.unwrap_or(7777),
+        })),
+        ProfileChoice::ConfigurationWizzard => {
+            Ok(Profile::ConfigurationWizzard(ConfigurationWizzardProfile))
+        }
+        ProfileChoice::FipsBluetoothRfcomm => Ok(Profile::FipsBluetoothRfcomm(
+            FipsBluetoothRfcommProfile::default(),
+        )),
     }
 }
 
@@ -2426,19 +3010,26 @@ fn cmd_maas_flash(
             );
             return ExitCode::from(2);
         }
-        match conwrt_local_std::specimen::verify_disk(target, whitelist) {
-            Ok(id) => println!(
-                "verified:  {} usb serial={} {}GB rw",
-                target.display(),
-                id.serial.as_deref().unwrap_or("?"),
-                id.size_bytes.unwrap_or(0) / 1_000_000_000
-            ),
+        let writer = match conwrt_local_std::specimen::verify_disk(target, whitelist) {
+            Ok(id) => {
+                println!(
+                    "verified:  {} usb serial={} {}GB rw",
+                    target.display(),
+                    id.serial.as_deref().unwrap_or("?"),
+                    id.size_bytes.unwrap_or(0) / 1_000_000_000
+                );
+                // #200: the verified serial is the library-level specimen
+                // evidence for the write handle (cross-checked against the
+                // live sysfs identity at open time).
+                let serial = id.serial.clone().unwrap_or_default();
+                FileBlockWriter::open_device_specimen(target, &serial)
+            }
             Err(msg) => {
                 eprintln!("flash refused: {msg}");
                 return ExitCode::from(2);
             }
-        }
-        match FileBlockWriter::open_device(target) {
+        };
+        match writer {
             Ok(w) => w,
             Err(e) => {
                 eprintln!("cannot pin target {}: {e}", target.display());
@@ -2628,6 +3219,58 @@ fn cmd_maas_vm(command: VmCommand) -> ExitCode {
                 }
             }
         }
+    }
+}
+
+/// Args for `conwrt fleet-derive` (see `cmd_fleet_derive`).
+struct FleetDeriveArgs<'a> {
+    mac: &'a str,
+    salt: &'a str,
+    length: usize,
+    hostname_prefix: &'a str,
+    ssid_prefix: Option<&'a str>,
+    network: &'a str,
+}
+
+/// `conwrt fleet-derive` — canonical fleet-identity derivations
+/// (conwrt-core::identity), printing both v1 (device-frozen) and v2
+/// (HKDF) values plus the derived hostname/SSID.
+fn cmd_fleet_derive(args: &FleetDeriveArgs) -> ExitCode {
+    use conwrt_core::identity::{clean_mac, derive_v1, derive_v2, hostname, wifi_ssid};
+    let mac12 = clean_mac(args.mac);
+    let ssid_prefix = args.ssid_prefix.unwrap_or(args.hostname_prefix);
+    // The wifi domain embeds the network (`wifi:<network>`) — the exact
+    // preimage the on-device shell builds (fleet_identity 1.x).
+    let wifi_domain = format!("wifi:{}", args.network);
+    let show = |label: &str, r: Result<String, conwrt_core::plan::Unsupported>| -> bool {
+        match r {
+            Ok(v) => {
+                println!("{label:<14} {v}");
+                true
+            }
+            Err(e) => {
+                eprintln!("conwrt: fleet-derive: {label}: {e}");
+                false
+            }
+        }
+    };
+    println!("mac12          {mac12}");
+    println!("hostname       {}", hostname(args.hostname_prefix, &mac12));
+    println!("ssid           {}", wifi_ssid(ssid_prefix, &mac12));
+    let ok = show("root_v1", derive_v1(&mac12, args.salt, "root", args.length))
+        & show(
+            "wifi_v1",
+            derive_v1(&mac12, args.salt, &wifi_domain, args.length),
+        )
+        & show("root_v2", derive_v2(&mac12, args.salt, "root", args.length))
+        & show(
+            "wifi_v2",
+            derive_v2(&mac12, args.salt, &wifi_domain, args.length),
+        );
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(2)
     }
 }
 
@@ -3164,7 +3807,12 @@ fn persist_new_host_key(
     }
     use conwrt_core::ssh::TrustStore;
     let mut store = FileTrustStore::new(kh_path.to_path_buf());
-    store.remember(addr, key);
+    if let Err(e) = store.remember(addr, key) {
+        // An unpersisted pin would make every later run a silent
+        // first-use (Codex P1 on #207) — abort instead.
+        eprintln!("error: {e}");
+        std::process::exit(2);
+    }
     println!(
         "host key:   {} (first use; recorded in {})",
         key.fingerprint,
@@ -3199,6 +3847,157 @@ fn board_matches(model: &conwrt_types::DeviceModel, board: &str) -> bool {
             .is_some_and(|names| names.iter().any(|name| name == board))
 }
 
+// ---------------------------------------------------------------------------
+// flash-ap391x: the two-stage no-serial CFG1 preparation (P1 Rust driver)
+// ---------------------------------------------------------------------------
+
+/// Prepare an AP391x CFG1 block for the `extreme-rdwr-tftp-initramfs`
+/// flash method. Parses the stock backup, applies the species recipe
+/// (stage-1: `run boot_net` only; final: `run boot_openwrt; run boot_net`
+/// with the 0x83600000 load address — the Sept-2026 constraint was this
+/// address, not kernel version), and writes the new block.
+fn flash_ap391x(
+    cfg1_backup: &Path,
+    tftp_server: &str,
+    ap_ip: &str,
+    stage: &str,
+    output: Option<PathBuf>,
+) -> ExitCode {
+    const CRC_OFFSET: usize = 5; // AP391x: 4-byte CRC + 1-byte active flag
+
+    // 1. Read and parse the stock block
+    let data = match std::fs::read(cfg1_backup) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("conwrt: cannot read {cfg1_backup:?}: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    if data.len() != 65536 {
+        eprintln!(
+            "conwrt: CFG1 block must be exactly 65536 bytes (got {})",
+            data.len()
+        );
+        return ExitCode::from(2);
+    }
+    let mut env = match conwrt_core::uboot_env::UbootEnvBlock::from_bytes(&data, CRC_OFFSET) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("conwrt: cannot parse CFG1 block: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    if !env.validate_crc() {
+        eprintln!(
+            "conwrt: WARNING: stock CFG1 CRC does not validate — the backup may be corrupt. Proceeding anyway (the new block gets a fresh CRC)."
+        );
+    }
+
+    let before: std::collections::BTreeMap<String, String> = env
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+
+    // 2. Apply the species recipe
+    env.set("WATCHDOG_COUNT", "0");
+    env.set("WATCHDOG_LIMIT", "0");
+    env.set("MOSTRECENTKERNEL", "0");
+    env.set("serverip", tftp_server);
+    env.set("ipaddr", ap_ip);
+
+    match stage {
+        "stage1" => {
+            // Stage 1: force TFTP boot (flash the initramfs from stock)
+            env.set("bootcmd", "run boot_net");
+            // boot_openwrt stays for the final transition
+            env.set(
+                "boot_openwrt",
+                "sf probe; sf read 0x83600000 0x280000 0xc00000; bootm 0x83600000",
+            );
+        }
+        "final" => {
+            // Final: flash first, TFTP fallback tail (semicolon, never ||)
+            env.set("bootcmd", "run boot_openwrt; run boot_net");
+            env.set(
+                "boot_openwrt",
+                "sf probe; sf read 0x83600000 0x280000 0xc00000; bootm 0x83600000",
+            );
+        }
+        _ => {
+            eprintln!("conwrt: --stage must be 'stage1' or 'final' (got {stage:?})");
+            return ExitCode::from(2);
+        }
+    }
+
+    // Strip ubi.mtd=0 from bootargs (causes kernel UBI attach failure)
+    if let Some(ba) = env.get("bootargs") {
+        let scrubbed: String = ba
+            .replace("ubi.mtd=0", " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        env.set("bootargs", &scrubbed);
+    }
+
+    // 3. Serialize and verify
+    let new_block = env.to_bytes();
+    let reparsed = match conwrt_core::uboot_env::UbootEnvBlock::from_bytes(&new_block, CRC_OFFSET) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("conwrt: internal error — reparse failed: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    if !reparsed.validate_crc() {
+        eprintln!("conwrt: internal error — new block CRC does not validate");
+        return ExitCode::from(2);
+    }
+
+    // 4. Print the diff
+    let after: std::collections::BTreeMap<String, String> = reparsed
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let changed: Vec<&String> = before
+        .keys()
+        .chain(after.keys())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .filter(|k| before.get(*k) != after.get(*k))
+        .collect();
+    println!(
+        "conwrt: CFG1 prepared ({stage} stage, {} keys changed)",
+        changed.len()
+    );
+    for k in &changed {
+        println!(
+            "  {k}:\n    old: {}\n    new: {}",
+            before.get(*k).map_or("<unset>", |v| v.as_str()),
+            after.get(*k).map_or("<unset>", |v| v.as_str()),
+        );
+    }
+
+    // 5. Write output
+    match output {
+        Some(path) => {
+            if let Err(e) = std::fs::write(&path, &new_block) {
+                eprintln!("conwrt: cannot write {path:?}: {e}");
+                return ExitCode::from(2);
+            }
+            println!("conwrt: wrote {} bytes to {path:?}", new_block.len());
+            println!("conwrt: next steps on the device:");
+            println!("  scp -O {path:?} root@<device>:/tmp/cfg1.bin");
+            println!("  flashcp /tmp/cfg1.bin /dev/mtd1   # CFG1 only; CFG2 stays pristine");
+        }
+        None => {
+            println!("conwrt: dry-run (no --output given). The prepared block is valid.");
+            println!("conwrt: next steps:");
+            println!("  conwrt flash-ap391x --output /tmp/cfg1-prepared.bin ... (to write)");
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3206,11 +4005,25 @@ mod tests {
     fn profile_args(profile: ProfileChoice) -> ProfileArgs {
         ProfileArgs {
             profile,
+            ap_nostr_npub: None,
+            ap_nostr_nsec: None,
+            ddns_domain: None,
+            ddns_username: None,
+            ddns_password: None,
+            ddns_update_url: None,
+            ddns_check_interval: None,
+            ddns_force_interval: None,
             download_kbps: None,
             upload_kbps: None,
             interface: "wan".into(),
             provider: None,
             listen_port: None,
+            iot_subnet: None,
+            iot_wan_access: None,
+            v6_reqprefix: None,
+            v6_ula_prefix: None,
+            v6_masq6: false,
+            v6_lan_assign: None,
             idle_timeout: None,
             max_auth_tries: None,
             password_auth: false,
@@ -3287,11 +4100,86 @@ mod tests {
             mptcp_server_ipv4: None,
             mptcp_server_port: None,
             mptcp_uuid: None,
+            tollgate_gateway_name: None,
+            tollgate_gateway_domain: None,
+            tollgate_clientid: None,
+            tollgate_allow_lan_ssh: false,
+            tollgate_no_hotplug: false,
+            tollgate_hotplug_interface: None,
+            tollgate_mint_url: None,
+            tollgate_lightning_address: None,
+            tollgate_price_per_minute: None,
+            tollgate_price_sats_per_mib: None,
+            tollgate_upstream_usd_per_gb: None,
+            tollgate_markup: None,
+            tollgate_fx_sats_per_usd: None,
+            vpn_ovpn_config: None,
+            vpn_ovpn_username: None,
+            vpn_ovpn_password: None,
+            vpn_ovpn_proto: None,
+            vpn_ovpn_no_kill_switch: false,
+            surfshark_username: None,
+            surfshark_password: None,
+            surfshark_country: None,
+            surfshark_gateway: None,
+            surfshark_iface: None,
+            surfshark_no_kill_switch: false,
+            ivpn_account_id: None,
+            ivpn_gateway: None,
+            ivpn_iface: None,
+            ivpn_no_kill_switch: false,
+            mullvad_account_token: None,
+            mullvad_country: None,
+            mullvad_gateway: None,
+            mullvad_iface: None,
+            mullvad_no_kill_switch: false,
+            node_nsec: None,
+            node_d_tag: None,
+            node_title: None,
+            node_endpoint_host: None,
+            node_endpoint_port: None,
+            node_country: None,
+            node_price_amount: None,
+            node_price_unit: None,
+            node_relays: None,
+            node_content: None,
+            node_nak_path: None,
+            ike2_username: None,
+            ike2_password: None,
+            ike2_station: None,
+            ike2_hostname: None,
+            ike2_no_hw_accel: false,
+            ike2_no_kill_switch: false,
+            ike2_no_management: false,
+            perf_client_ssid: None,
+            perf_server_ssid: None,
+            perf_server_port: None,
             trm_radio: None,
             trm_timeout: None,
             trm_retry: None,
             trm_no_captive: false,
         }
+    }
+
+    #[test]
+    fn build_profile_ap_nostr_id_gates_at_plan_time() {
+        let mut args = profile_args(ProfileChoice::ApNostrId);
+        let Profile::ApNostrId(ap) = &build_profile(&args).expect("ap-nostr-id builds") else {
+            panic!("ap-nostr-id profile");
+        };
+        // empty-empty: profile builds, plan time refuses (host-side
+        // generation boundary)
+        assert!(ap.npub.is_empty() && ap.nsec.is_empty());
+        assert!(matches!(
+            ap.validate(),
+            Err(conwrt_core::plan::Unsupported::InvalidParams(_))
+        ));
+        args.ap_nostr_npub = Some("npub1qqv9p7wq3zq5x2swp3jv4tdd6syr8whs".into());
+        args.ap_nostr_nsec = Some("nsec1qqv9p7wq3zq5x2swp3jv4tdd6syr8whs".into());
+        let Profile::ApNostrId(ap) = &build_profile(&args).expect("ap-nostr-id builds") else {
+            panic!("ap-nostr-id profile");
+        };
+        assert!(ap.validate().is_ok());
     }
 
     #[test]
@@ -3316,6 +4204,91 @@ mod tests {
         assert_eq!(mp.server_port, 16384);
         assert_eq!(mp.server_ipv4, "203.0.113.7");
         assert!(mp.validate().is_ok());
+    }
+
+    #[test]
+    fn build_profile_vpn_openvpn_defaults_and_gate() {
+        let Profile::VpnOpenvpn(vo) =
+            &build_profile(&profile_args(ProfileChoice::VpnOpenvpn)).expect("builds")
+        else {
+            panic!("vpn-openvpn profile");
+        };
+        assert_eq!(vo.proto, "udp");
+        assert!(vo.kill_switch);
+        // empty config refused at plan time (heredoc + choice gates)
+        assert!(matches!(
+            vo.validate(),
+            Err(conwrt_core::plan::Unsupported::InvalidParams(_))
+        ));
+        let mut args = profile_args(ProfileChoice::VpnOpenvpn);
+        args.vpn_ovpn_config = Some("client\nremote vpn.example.com 1194".into());
+        args.vpn_ovpn_no_kill_switch = true;
+        let Profile::VpnOpenvpn(set) = &build_profile(&args).expect("builds") else {
+            panic!("vpn-openvpn profile");
+        };
+        assert!(!set.kill_switch);
+        assert!(set.validate().is_ok());
+    }
+
+    #[test]
+    fn build_profile_vpn_surfshark_gates_at_plan_time() {
+        let Profile::VpnSurfshark(ss) =
+            &build_profile(&profile_args(ProfileChoice::VpnSurfshark)).expect("builds")
+        else {
+            panic!("surfshark profile");
+        };
+        assert_eq!(ss.upstream_iface, "wwan");
+        assert!(ss.kill_switch);
+        // empty credentials/gateway refused at plan time
+        assert!(matches!(
+            ss.validate(),
+            Err(conwrt_core::plan::Unsupported::InvalidParams(_))
+        ));
+        let mut args = profile_args(ProfileChoice::VpnSurfshark);
+        args.surfshark_username = Some("svcuser".into());
+        args.surfshark_password = Some("svcpass".into());
+        args.surfshark_gateway = Some("192.168.8.1".into());
+        args.surfshark_country = Some("Germany".into());
+        let Profile::VpnSurfshark(set) = &build_profile(&args).expect("builds") else {
+            panic!("surfshark profile");
+        };
+        assert!(set.validate().is_ok());
+    }
+
+    #[test]
+    fn build_profile_tollgate_defaults_and_pricing_gate() {
+        let Profile::Tollgate(tg) =
+            &build_profile(&profile_args(ProfileChoice::Tollgate)).expect("tollgate builds")
+        else {
+            panic!("tollgate profile");
+        };
+        // 1.x defaults ride omitted flags; validate passes (no derivation)
+        assert_eq!(
+            (tg.clientid.as_str(), tg.hotplug_interface.as_str()),
+            ("mac", "wwan")
+        );
+        assert!(tg.install_hotplug && !tg.allow_lan_ssh);
+        assert!(tg.validate().is_ok());
+
+        // derivation without an explicit fx rate refuses at plan time
+        // (the I/O-free planner purity delta)
+        let mut args = profile_args(ProfileChoice::Tollgate);
+        args.tollgate_upstream_usd_per_gb = Some("0.83".into());
+        let Profile::Tollgate(deriving) = &build_profile(&args).expect("tollgate builds") else {
+            panic!("tollgate profile");
+        };
+        assert!(matches!(
+            deriving.validate(),
+            Err(conwrt_core::plan::Unsupported::InvalidParams(_))
+        ));
+
+        // wifi capability gate on the security profile
+        assert_eq!(
+            build_profile(&profile_args(ProfileChoice::TollgateSecurity))
+                .expect("security builds")
+                .requires(),
+            &["wifi"]
+        );
     }
 
     #[test]
