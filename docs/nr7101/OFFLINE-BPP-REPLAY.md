@@ -46,14 +46,40 @@ Two properties that make it trustworthy:
 - **It cannot poison an order.** The `err:` path's cancel is gated on
   `bpp_file == NULL`. Offline replays have no ES9+ session to cancel.
 
+## Correction (2026-11-30): `-b` is a diagnostic, NEVER an install path
+
+The section above overstates what `-b` proves. A **Bound**ProfilePackage is
+bound to the secure channel of the live session that produced it. Replaying a
+captured one asks the eUICC to resume cryptographic state that no longer
+exists, so `initialiseSecureChannel` answering `6985` (*conditions of use not
+satisfied*) is the **correct, expected** answer — not a fault, not a latch, and
+not a symptom to be explained.
+
+Measured on the NR7101 / Quectel RG502Q-EA: every offline `-b` run returns
+`6985` on the first load APDU, on a card that reads perfectly. Three separate
+causes were invented on top of that status word before this was understood.
+
+Consequences:
+
+- **Success criterion for `-b` is "reaches the load stage and reports a decoded
+  status"** — never "returns 9000". A `-b` run that reaches the load and reports
+  `6985` is a passing diagnostic.
+- **`-b` cannot tell you whether a live install will succeed.** It can only
+  tell you the package parses and the APDU path reaches the card. Do not gate a
+  live install on a `-b` result.
+- **`6985` from `-b` carries no information about card health.** Check health
+  with `profile list` / `chip info`, which do return `9000`.
+
 ## Rule that follows: never cancel a stage you did not reach
 
 If the load fails, the session is already dead from the DP's point of view the
 moment lpac cancels it — and you lose the code. Prefer, in order:
 
 1. Capture the full `getBoundProfilePackage` response **before** the load runs.
-2. Debug the load offline with `-b`.
-3. Only run a live `profile download` when you believe the load will succeed.
+2. Debug the **transport and framing** offline with `-b` (see the correction
+   above — this does not validate the install).
+3. Only run a live `profile download` when you believe the load will succeed,
+   and with the cancel gate in place so a failure does not consume the order.
 
 The relay must log responses untruncated for this to work. The earlier log
 capped each body at 4000 bytes, which silently truncated a 7823-byte
