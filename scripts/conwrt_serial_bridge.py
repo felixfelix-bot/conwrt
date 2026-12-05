@@ -52,6 +52,14 @@ STOP = threading.Event()
 REMOTE_SH = r"""
 TTY="$1"
 LOG="${2:-/tmp/conwrt-bridge-target.log}"
+# Test seams (defaults preserve on-device behavior exactly; BusyBox-safe
+# parameter expansion — see tests/test_serial_bridge.py, which runs THIS
+# script against a fake inittab/ps to pin every exit route's restore path).
+INITTAB="${CONWRT_BRIDGE_INITTAB:-/etc/inittab}"
+INITTAB_BAK="${CONWRT_BRIDGE_INITTAB_BAK:-/etc/inittab.bak-conwrt}"
+PS_CMD="${CONWRT_BRIDGE_PS:-ps}"
+HUP_TARGET="${CONWRT_BRIDGE_HUP_TARGET:-1}"
+SLEEP_S="${CONWRT_BRIDGE_SLEEP:-1}"
 
 free_tty() {
   # BusyBox inittab console ids are device BASENAMES ("ttyMSM0"), never
@@ -59,25 +67,25 @@ free_tty() {
   # more), not [^#].* (which demands a leading char and never matched: the
   # getty was never actually freed, and its respawn raced the cats for bytes).
   TTYID="${TTY#/dev/}"
-  if grep -q "^[^#]*$TTYID" /etc/inittab 2>/dev/null; then
-    [ -f /etc/inittab.bak-conwrt ] || cp /etc/inittab /etc/inittab.bak-conwrt 2>/dev/null
-    sed -i "s|^\([^#]*$TTYID\)|#\1|" /etc/inittab 2>/dev/null
-    kill -HUP 1 2>/dev/null
-    sleep 1
+  if grep -q "^[^#]*$TTYID" "$INITTAB" 2>/dev/null; then
+    [ -f "$INITTAB_BAK" ] || cp "$INITTAB" "$INITTAB_BAK" 2>/dev/null
+    sed -i "s|^\([^#]*$TTYID\)|#\1|" "$INITTAB" 2>/dev/null
+    kill -HUP "$HUP_TARGET" 2>/dev/null
+    sleep "$SLEEP_S"
   fi
   # kill anything already holding the tty: a console getty (or the /bin/login
   # an askfirst activation leaves behind) OR a stale 'cat $TTY' from a
   # previous bridge run (two readers race for the same bytes).
-  for p in $(ps | grep -E "askfirst|getty|login\.sh|/bin/login |cat $TTY" | grep -v grep | awk '{print $1}'); do
+  for p in $("$PS_CMD" | grep -E "askfirst|getty|login\.sh|/bin/login |cat $TTY" | grep -v grep | awk '{print $1}'); do
     kill "$p" 2>/dev/null
   done
-  sleep 1
+  sleep "$SLEEP_S"
 }
 
 restore_tty() {
-  if [ -f /etc/inittab.bak-conwrt ]; then
-    cp /etc/inittab.bak-conwrt /etc/inittab 2>/dev/null
-    kill -HUP 1 2>/dev/null
+  if [ -f "$INITTAB_BAK" ]; then
+    cp "$INITTAB_BAK" "$INITTAB" 2>/dev/null
+    kill -HUP "$HUP_TARGET" 2>/dev/null
   fi
 }
 
@@ -105,8 +113,19 @@ trap on_terminate TERM INT
 # stream drop (bridge side closed the channel -> cat EOF -> normal exit):
 # reap helpers but do NOT restore the getty (see comment above REMOTE_SH)
 trap '[ "$INTENTIONAL" = 1 ] || { kill $TXPID $RXPID 2>/dev/null; rm -f "$FIFO"; }' EXIT
-# hold the channel open on stdin; when the bridge drops us, stdin EOF -> exit
-cat > "$FIFO"
+# hold the channel open on stdin; a lone STOP token means the bridge is
+# stopping us deliberately (systemctl stop) — restore the getty (#279);
+# every other line forwards to the tty fifo as before.
+while IFS= read -r line; do
+  if [ "$line" = "___CONWRT-BRIDGE-STOP___" ]; then
+    INTENTIONAL=1
+    restore_tty
+    kill $TXPID $RXPID 2>/dev/null
+    rm -f "$FIFO"
+    exit 0
+  fi
+  printf '%s\n' "$line" > "$FIFO"
+done
 """
 
 
@@ -170,6 +189,18 @@ class SSHStream:
 
     def stop(self) -> None:
         if self.proc and self.proc.poll() is None:
+            # #279: tell the REMOTE script this stop is intentional so it
+            # restores the console getty — a local terminate() only drops
+            # the channel, and the remote EXIT trap skips restore_tty.
+            try:
+                if self.proc.stdin and not self.proc.stdin.closed:
+                    self.proc.stdin.write(b"___CONWRT-BRIDGE-STOP___\n")
+                    self.proc.stdin.flush()
+                    self.proc.wait(timeout=5)
+                    self.proc = None
+                    return
+            except Exception:
+                pass
             try:
                 self.proc.terminate()
                 self.proc.wait(timeout=5)
@@ -301,7 +332,7 @@ class Bridge:
 def main() -> int:
     ap = argparse.ArgumentParser(description="Bridge a router UART console (via SSH) to a TCP port.")
     ap.add_argument("--target", required=True, help="SSH target of the LISTENER router (e.g. root@192.168.104.51)")
-    ap.add_argument("--jump", default=None, help="SSH ProxyJump bastion (e.g. root@192.168.13.2)")
+    ap.add_argument("--jump", default=None, help="SSH ProxyJump bastion (e.g. root@<bench-switch>)")
     ap.add_argument("--tty", default="/dev/ttyMSM0", help="console device on the listener")
     ap.add_argument("--remote-log", default="/tmp/conwrt-bridge-target.log", help="unused side-channel log name on listener")
     ap.add_argument("--listen-host", default="127.0.0.1")

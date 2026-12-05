@@ -72,6 +72,18 @@ impl core::str::FromStr for ImageType {
 }
 
 impl ImageType {
+    /// SPEC §4: wire byte carries the type bit directly (map to [Self]).
+    pub fn from_wire_bits(b: u8) -> Option<Self> {
+        match b {
+            0x01 => Some(Self::Bootbase),
+            0x02 => Some(Self::Rom),
+            0x04 => Some(Self::Ras),
+            0x08 => Some(Self::Romd),
+            0x10 => Some(Self::Backup),
+            _ => None,
+        }
+    }
+
     /// Wire bitmap bit for this image type.
     #[must_use]
     pub const fn bit(self) -> u8 {
@@ -110,12 +122,152 @@ impl fmt::Display for ImageType {
     }
 }
 
+/// Why a payload was refused by [`validate_payload`].
+///
+/// The distinction matters for the operator: a `SysupgradeTar` is a *valid
+/// OpenWrt image for the wrong channel* (the two-region NAND flow, #782),
+/// not a corrupt file — the guidance differs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PayloadError {
+    /// Fewer than 4 bytes — nothing to inspect.
+    TooShort,
+    /// A valid OpenWrt sysupgrade-tar: kernel+root members for TWO flash
+    /// regions. One RAS container can never carry it (#782/#910).
+    SysupgradeTar,
+    /// Anything else without a ZyXEL RAS magic.
+    NotRas,
+}
+
+impl fmt::Display for PayloadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::TooShort => "payload is shorter than 4 bytes",
+            Self::SysupgradeTar => {
+                "payload is an OpenWrt sysupgrade tar (kernel+root for two \
+                 flash regions) — one RAS multicast cannot install it; use \
+                 the two-stage flow (initramfs + sysupgrade, #782/#910)"
+            }
+            Self::NotRas => "payload carries no ZyXEL RAS magic",
+        })
+    }
+}
+
+impl core::error::Error for PayloadError {}
+
+/// Magic per the RE'd flash-commit gate (conwrt-bench
+/// docs/research/2026-11-10-zloader-re-findings.md §2 [P]):
+/// firmware 0x30524448 / bootloader 0x34524448 — which the REAL
+/// NR7101 images store LE-loaded as file bytes "0RDH"/"4RDH"
+/// (verified against the stock 25.12.6 image, sha b4b6c10a…,
+/// #836/#847). The ASCII "HDR0"/"HDR4" spellings are kept for
+/// synthetic/legacy payloads, as is the 83 80 00 00 constant from
+/// a different ZyXEL family.
+const RAS_MAGICS: [[u8; 4]; 5] = [
+    *b"HDR0",
+    *b"HDR4",
+    *b"0RDH", // 0x30524448 LE-stored — real firmware images
+    *b"4RDH", // 0x34524448 LE-stored — real bootloader images
+    [0x83, 0x80, 0x00, 0x00],
+];
+
+/// Kernel-slot payload gate: refuse non-RAS payloads BEFORE any multicast.
+///
+/// A sysupgrade tar container ("sysupgrade-…" first member), a squashfs, or
+/// any stray file flashed raw into a bootloader slot is a brick. Found
+/// live: the Rust CLI happily accepted an ASU sysupgrade .bin as "type=ras"
+/// (that field is the PARTITION selector, not a format check). Moved here
+/// from the CLI (2026-11-29) so the fixtures can pin it — the #782 class:
+/// the format question must be answered offline, before any unit spends a
+/// listen window.
+///
+/// `allow_raw` is the deliberate-research escape hatch (the #847 lesson:
+/// never hard-refuse what might be a genuine image — gate, hint, escape).
+pub fn validate_payload(image: &[u8], ty: ImageType, allow_raw: bool) -> Result<(), PayloadError> {
+    if allow_raw || !matches!(ty, ImageType::Ras | ImageType::Backup) {
+        return Ok(());
+    }
+    if image.len() < 4 {
+        return Err(PayloadError::TooShort);
+    }
+    if image.starts_with(b"sysupgrade-") {
+        // OpenWrt sysupgrade-tar: the first member header starts with the
+        // "sysupgrade-<target>/" directory name (verified: the NR7101's
+        // squashfs-sysupgrade.bin opens with "sysupgrade-zyxel_nr7101/").
+        return Err(PayloadError::SysupgradeTar);
+    }
+    if RAS_MAGICS.iter().any(|m| image.starts_with(m)) {
+        Ok(())
+    } else {
+        Err(PayloadError::NotRas)
+    }
+}
+
 /// ZyXEL payload checksum: byte sum accumulated in a `u32` (wrapping,
 /// exactly like the Go/C originals), folded once into 16 bits.
 ///
 /// NOTE: this is a plain fold — no one's-complement, no zero substitution
 /// (it is NOT the internet checksum).
 #[must_use]
+/// Wire header, SPEC §2 (conwrt #691): 30 bytes, big-endian fields.
+/// Single source of truth for framing; sender and future receivers share it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Header {
+    /// SPEC §2 +4: checksum16 over the payload (BE).
+    pub checksum: u16,
+    /// SPEC §2 +6: block sequence number (BE; reassembly key, §5).
+    pub block_seq: u32,
+    /// SPEC §2 +0xa: payload length in bytes (BE).
+    pub payload_len: u32,
+    /// SPEC §2 +0xe: total image size (BE).
+    pub total_size: u32,
+    /// SPEC §4 +0x12: stream type bit.
+    pub image_type: ImageType,
+    /// SPEC §2 +0x15: sender's total-type mask (completion condition, §5).
+    pub total_type_mask: u8,
+    /// SPEC §7 +0x16: command tail flags (e.g. 0x02 erase rom, 0x04 erase romd).
+    pub cmd_flags: u16,
+    /// SPEC §7 +0x18: command bits.
+    pub cmd_bits: u8,
+}
+
+impl Header {
+    /// SPEC §2: encode into the fixed 30-byte wire header.
+    pub fn encode(&self, out: &mut [u8; HEADER_LEN]) {
+        out[..3].copy_from_slice(b"zyx");
+        out[3] = 0;
+        out[4..6].copy_from_slice(&self.checksum.to_be_bytes());
+        out[6..10].copy_from_slice(&self.block_seq.to_be_bytes());
+        out[10..14].copy_from_slice(&self.payload_len.to_be_bytes());
+        out[14..18].copy_from_slice(&self.total_size.to_be_bytes());
+        out[18] = self.image_type.bit(); // SPEC §4: type bit at +0x12 low byte (&0xff00 at gate)
+        out[20] = 0;
+        out[21] = self.total_type_mask;
+        out[22..24].copy_from_slice(&self.cmd_flags.to_be_bytes());
+        out[24] = self.cmd_bits;
+        for b in out[25..HEADER_LEN].iter_mut() {
+            *b = 0xFF;
+        }
+    }
+
+    /// SPEC §2: decode; None on bad magic/framing (§6 gate entry).
+    pub fn decode(buf: &[u8]) -> Option<Self> {
+        if buf.len() < HEADER_LEN || &buf[0..3] != b"zyx" {
+            return None;
+        }
+        Some(Self {
+            checksum: u16::from_be_bytes([buf[4], buf[5]]),
+            block_seq: u32::from_be_bytes(buf[6..10].try_into().ok()?),
+            payload_len: u32::from_be_bytes(buf[10..14].try_into().ok()?),
+            total_size: u32::from_be_bytes(buf[14..18].try_into().ok()?),
+            image_type: ImageType::from_wire_bits(buf[18])?,
+            total_type_mask: buf[21],
+            cmd_flags: u16::from_be_bytes([buf[22], buf[23]]),
+            cmd_bits: buf[24],
+        })
+    }
+}
+
+/// SPEC §3: checksum16 — byte-sum folded once (receiver FUN_8402f740).
 pub fn checksum(data: &[u8]) -> u16 {
     let mut total: u32 = 0;
     for &b in data {
@@ -217,6 +369,67 @@ pub fn header(chunk: &[u8], pid: u32, file_len: u32, ty: ImageType) -> [u8; HEAD
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- payload gate (validate_payload) — the #782/#847 pins ----
+    // Fixture shapes mirror the real artifacts: the stock NR7101
+    // initramfs-recovery.bin opens "0RDH" (sha b4b6c10a…), and the
+    // squashfs-sysupgrade.bin opens "sysupgrade-zyxel_nr7101/".
+
+    #[test]
+    fn gate_accepts_every_real_ras_magic() {
+        for magic in [
+            &b"0RDH...."[..],
+            b"HDR0....",
+            b"HDR4....",
+            b"4RDH....",
+            &[0x83u8, 0x80, 0x00, 0x00, 0xff, 0xff],
+        ] {
+            assert!(
+                validate_payload(magic, ImageType::Ras, false).is_ok(),
+                "RAS magic {magic:?} must pass the gate"
+            );
+        }
+    }
+
+    #[test]
+    fn gate_refuses_the_sysupgrade_tar_with_the_two_region_reason() {
+        // the exact opening bytes of the NR7101 squashfs-sysupgrade.bin
+        let tar = b"sysupgrade-zyxel_nr7101/\x00\x00\x00\x00kernel-rootfs";
+        let err = validate_payload(tar, ImageType::Ras, false).unwrap_err();
+        assert_eq!(err, PayloadError::SysupgradeTar);
+        // the guidance must teach the two-stage flow, not just refuse
+        let msg = err.to_string();
+        assert!(
+            msg.contains("two"),
+            "message should name the two-region reality"
+        );
+        assert!(msg.contains("#782"), "message should cite the analysis");
+    }
+
+    #[test]
+    fn gate_refuses_random_and_short_payloads() {
+        assert_eq!(
+            validate_payload(b"\x00\x01", ImageType::Ras, false).unwrap_err(),
+            PayloadError::TooShort
+        );
+        assert_eq!(
+            validate_payload(b"hsqs - squashfs!", ImageType::Ras, false).unwrap_err(),
+            PayloadError::NotRas
+        );
+        assert_eq!(
+            validate_payload(b"ELF\x02garbage", ImageType::Ras, false).unwrap_err(),
+            PayloadError::NotRas
+        );
+    }
+
+    #[test]
+    fn gate_escape_hatch_and_non_kernel_slots_pass() {
+        // the #847 lesson: --allow-raw is the deliberate-research path
+        assert!(validate_payload(b"anything", ImageType::Ras, true).is_ok());
+        // other slots (rom/bootbase/romd) are not kernel-slot flashes
+        assert!(validate_payload(b"anything", ImageType::Rom, false).is_ok());
+        assert!(validate_payload(b"anything", ImageType::Bootbase, false).is_ok());
+    }
 
     /// Golden vectors generated from the Go implementation's semantics
     /// (cmd/zycast/main.go, hardware-tested) — see docs/zycast.md §6.
