@@ -30,6 +30,11 @@ pub enum MachineState {
     Ready,
     /// Allocation in progress.
     Allocating,
+    /// Allocated to this project, not yet deploying — a SUCCESSFUL
+    /// allocate reports this, not Allocating (canonical lifecycle
+    /// Ready → Allocated → Deploying; previously collapsed into
+    /// Other("Allocated"), Codex P2 on #200).
+    Allocated,
     /// Deployment in progress.
     Deploying,
     /// Deployed and running.
@@ -75,6 +80,23 @@ impl MachineState {
             Self::FailedCommissioning | Self::FailedTesting | Self::FailedDeployment | Self::Broken
         )
     }
+
+    /// Whether `release` is the valid transition toward the pool. Only
+    /// held/deployed-class states accept it: for New/Commissioning/Broken/
+    /// Missing/Retired-class states MAAS answers 409 Conflict, and the
+    /// destroy path used to abort on that error before `delete` ever ran —
+    /// the VM leaked (#337).
+    #[must_use]
+    pub fn release_required(&self) -> bool {
+        matches!(
+            self,
+            Self::Allocated
+                | Self::Deploying
+                | Self::Deployed
+                | Self::Releasing
+                | Self::Maintenance
+        )
+    }
 }
 
 impl fmt::Display for MachineState {
@@ -84,6 +106,7 @@ impl fmt::Display for MachineState {
             Self::Commissioning => f.write_str("Commissioning"),
             Self::Ready => f.write_str("Ready"),
             Self::Allocating => f.write_str("Allocating"),
+            Self::Allocated => f.write_str("Allocated"),
             Self::Deploying => f.write_str("Deploying"),
             Self::Deployed => f.write_str("Deployed"),
             Self::Releasing => f.write_str("Releasing"),
@@ -108,6 +131,7 @@ impl FromStr for MachineState {
             "Commissioning" => Self::Commissioning,
             "Ready" => Self::Ready,
             "Allocating" => Self::Allocating,
+            "Allocated" => Self::Allocated,
             "Deploying" => Self::Deploying,
             "Deployed" => Self::Deployed,
             "Releasing" => Self::Releasing,
@@ -151,14 +175,21 @@ impl VmSpec {
     /// Validate against the lab's compose bounds. Mirrors the shc-toolkit
     /// parameter discipline: reject early, never at the API.
     pub fn validate(&self) -> Result<(), ComputeError> {
-        if self.name.is_empty()
-            || !self
-                .name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        // RFC 1035 label shape: 1-63 bytes, alphanumeric or '-', with
+        // alphanumeric FIRST and LAST — '-', 'host-', '-host', and >63
+        // byte labels previously passed and only failed in the remote
+        // compose call, after workflow execution had begun (Codex P2
+        // on #200).
+        let n = self.name.as_bytes();
+        let edge_ok = |b: u8| b.is_ascii_alphanumeric();
+        if n.is_empty()
+            || n.len() > 63
+            || !n.iter().all(|b| edge_ok(*b) || *b == b'-')
+            || !edge_ok(n[0])
+            || !edge_ok(n[n.len() - 1])
         {
             return Err(ComputeError::InvalidSpec(
-                "name must be a non-empty DNS label (alphanumeric or '-')".into(),
+                "name must be a DNS label: 1-63 bytes, alphanumeric or '-', alphanumeric first and last".into(),
             ));
         }
         if !(1..=64).contains(&self.cores) {
@@ -425,11 +456,10 @@ impl<C: MaasClient, T: Time> ComputeProvider for MaasProvider<C, T> {
             .machine(system_id)
             .await
             .map_err(|e| ComputeError::Client(e.to_string()))?;
-        if !m.state.can_allocate() {
-            self.client
-                .release(system_id)
-                .await
-                .map_err(|e| ComputeError::Client(e.to_string()))?;
+        // Release ONLY states where MAAS accepts it; a 409 on release must
+        // not strand the machine — delete is the stronger cleanup, so a
+        // failed release falls through instead of aborting (#337).
+        if m.state.release_required() && self.client.release(system_id).await.is_ok() {
             self.await_state(system_id, "Ready", MachineState::can_allocate)
                 .await?;
         }
