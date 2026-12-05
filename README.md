@@ -45,6 +45,18 @@ Other entry points:
 | `python3 scripts/conwrt_tui.py` | Interactive discovery TUI (preview/dry-run by design) |
 | `conwrt flash --model-id ID --request-image` | Direct flash of a known model |
 
+Dark or just-flashed unit (the detection-and-recovery first moves, in order — see docs/DETECTION-RECOVERY-TOOLING.md):
+
+| Command | What it does |
+|---------|--------------|
+| `conwrt listen` | Classify a boot/PoE-cycle capture into a JSON verdict + next action (kernel-up → v6door, ARP leak → alias-probe, vendor beacon → model hints) |
+| `conwrt discover` | The dark-unit ladder: positive control → v6 link-local → v4 archaeology → banners; credentials printed, never executed |
+| `conwrt v6door` | Dial a unit's derived `fe80::` link-local through an on-link host (survives every v4 failure mode) |
+| `conwrt adopt` | Post-flash adoption as one gate ladder: rogue-DHCP disarm, mgmt IP, SSH key — every value read back |
+| `conwrt initramfs-bake --model-id ID` | Emit the profile-baked overlay (uci-defaults identity + SDK build recipe) for a zycast stage-1 boot — DHCP-off forced, empty fragment refused (#784) |
+| EAD raw-L2 shell (see docs/EAD-EMERGENCY-ACCESS.md) | Deploy-on-demand root shell over broadcast Ethernet for bench troubleshooting — six upstream fixes required, fork branch `ead-bench-fixes`; **not recommended for production units** |
+| `conwrt felix-preflight --stage {flash,configure,esim} …` | The stage-gated checklist driver for the flash → configure → eSIM chain: machine-checkable gates with evidence, verdicts READY/BLOCKED/PENDING (#853, #876) |
+
 Device in a weird state (wrong IP, no recovery mode)? Put it in recovery first — for most models hold reset while powering on. `conwrt watch` will find it once the U-Boot recovery server answers.
 
 ## Requirements
@@ -126,6 +138,17 @@ Requirements for the VM layers: Linux with KVM (`/dev/kvm`),
 preparation. The VM fixture boots a per-session qcow2 overlay over a pristine
 base, so every run starts from clean state. A full integration run including
 the flash lifecycle takes ~7 minutes.
+
+Two caveats on that "clean state" claim (conwrt#374):
+
+- **First run is not clean:** the flash-lifecycle tests skip until the
+  integration suite has run once (the fixture prepares the VM image and
+  state on the first pass — the skip message in `test_flash_lifecycle.py`
+  hints this). Budget one warm-up run before expecting the full suite.
+- **Bench mode is NOT overlay-isolated:** `make bench` boots the raw disk
+  directly — mutations persist across bench runs (that is the point of
+  bench evidence collection). The per-session overlay isolation described
+  above applies to the QEMU integration fixture only.
 
 ### Conwrt 2.0 (Rust foundation)
 
@@ -467,6 +490,36 @@ Each model JSON contains vendor info, OpenWrt target/device/arch, hardware specs
 conwrt doesn't just install OpenWrt — it installs OpenWrt **pre-configured for a specific use case**. Instead of flashing a stock image and then reading wiki docs to manually configure your router, you declare what you want in `config.toml` and the firmware arrives ready to go.
 
 **Status: 14/15 use cases tested on OpenWrt 24.10.2** (QEMU/SHC). See [test results](https://tests.tollgate.me/) (conwrt tab). Use cases requiring WiFi (guest-wifi, travelmate, ap-nostr-id) need physical hardware. MPTCP bonding requires OpenWrt 25.12+ or SNAPSHOT.
+
+<!-- BEGIN generated:test-status -->
+**Test status (generated — do not edit; sources: `tests/integration/_pins.py`, `docs/roadmap/parity-matrix.md`, the use-case registry; refresh: `make gen-status`):**
+- QEMU/oracle image: OpenWrt **25.12.5** (single pin: `tests/integration/_pins.py`)
+- §4 typed-ops: **? of 34** presets ported with golden parity
+- 1.x registry: **46** presets, **16** still 1.x-untested (ap-nostr-id, ddns, fleet_identity, iot, ipv6-wan, maas-portable-lab, openperf_client, openperf_server, rescue-watchdog, vpn-ivpn, vpn-mullvad, vpn-node, vpn-nordvpn-ikev2, vpn-openvpn, vpn-pia-openvpn, vpn-surfshark)
+- Policy: 24.x models plan with a deprecation warning (CVE-2026-98432 / EoS — #607); mptcp-bonding requires ≥ 25.12 and a kernel ≥ 6.12.113
+<!-- END generated:test-status -->
+
+### Security & platform floors (2026-10-31)
+
+- **CVE-2026-98432** (CVSS 9.8): a use-after-free in the kernel's IPv4
+  TCP handshake path — remotely reachable by any unauthenticated peer,
+  with a publicly demonstrated zero-click **root** exploit chain against
+  hosts running **MPTCP listeners** (Anthropic, Oct 27; ~53 min to RCE).
+  Fixed upstream at kernel **6.12.113** (and 6.6.159 / 6.1.190 / 5.15.223
+  on the older LTS series). Because Go ≥ 1.24 enables MPTCP **by default**
+  for TCP listeners, any Go service on an unpatched kernel — including
+  tollgate-wrt and BSBF's xray — may expose an MPTCP listener without
+  anyone asking for one.
+- **conwrt 2.x enforces this at three layers**: profiles declare hard
+  OpenWrt floors (`mptcp-bonding` refuses to plan below **25.12**), every
+  apply against a 24.x model carries a **deprecation warning** (24.10's
+  6.6 kernels are past end-of-support with unpatched CVEs — warn and
+  plan the upgrade, not silent refusal), and the mptcp-bonding
+  verification refuses to report a healthy apply on a kernel below
+  6.12.113.
+- **Server side (your VPS)**: patch the kernel (≥ 6.12.113 / distro
+  equivalent) — disabling MPTCP alone is NOT sufficient (the UAF fires
+  through ordinary TCP; it merely removes the proven root path).
 
 ### How It Works
 
