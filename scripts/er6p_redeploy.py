@@ -59,7 +59,7 @@ def pty_ssh(port: int, command: str, tries: int = 12) -> str:
                "-o", "ConnectTimeout=8", "root@127.0.0.1", command]
         pid, fd = pty.fork()
         if pid == 0:
-            os.close(2); os.execvp(cmd[0], cmd)  # noqa: keep stderr out of pty
+            os.close(2); os.execvp(cmd[0], cmd)  # keep stderr out of the pty stream
         out = b""; deadline = time.time() + 15
         while time.time() < deadline:
             r, _, _ = select.select([fd], [], [], 1)
@@ -87,6 +87,12 @@ def stage_preflight():
         time.sleep(3)
         o = erx("uci get dhcp.lan_guest.ignore")
     ok("lan_guest DHCP armed") if o.strip() == "0" else die(f"lan_guest ignore={o!r}")
+    # #283: the value stuck, but the service must also be ALIVE — a restarted
+    # dnsmasq that died leaves the catch stage silently DHCP-less.
+    o = erx("pidof dnsmasq")
+    if not o.strip():
+        die("preflight: dnsmasq not running after lan_guest arm — DHCP path dead")
+    ok("dnsmasq alive after arm")
     o = erx("ip route show 192.168.1.1")
     if "br-lan.14" not in o:
         o2 = erx("ip route change 192.168.1.1/32 dev br-lan.14 src 192.168.1.250 2>/dev/null || ip route add 192.168.1.1/32 dev br-lan.14 src 192.168.1.250; ip route show 192.168.1.1")

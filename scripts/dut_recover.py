@@ -40,6 +40,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from conwrt.sshbench import scp_user_at, ssh_opts
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WATCHER = r"""#!/bin/sh
@@ -49,16 +50,30 @@ ENDPOINT="__ENDPOINT__"
 FIELD="__FIELD__"
 IMG=/tmp/dut-recovery.bin
 LOG=/tmp/dut-flash.log
-echo "$(date) watcher armed: polling http://$RIP/" >> $LOG
+# Recovery gate (#273): accept ONLY the model's expected status (default
+# 200) and, when configured, the recovery-page signature in the body —
+# ANY non-000 code used to count as "recovery up", so a 404 from stock
+# firmware or another server at the recovery IP (the D-Link model shares
+# 192.168.0.1 across modes) triggered a firmware upload to the wrong
+# handler that still logged UPLOAD DONE.
+EXPECT="__EXPECT__"
+SIGNATURE="__SIGNATURE__"
+echo "$(date) watcher armed: polling http://$RIP/ (expect HTTP $EXPECT)" >> $LOG
 i=0
 while [ $i -lt __LOOPS__ ]; do
-  code=$(curl -m 2 -s -o /dev/null -w '%{http_code}' http://$RIP/ 2>/dev/null)
-  if [ -n "$code" ] && [ "$code" != "000" ]; then
-    echo "$(date) RECOVERY UP (HTTP $code) - uploading $IMG" >> $LOG
-    curl -m 400 -s -F "$FIELD=@$IMG" -o /tmp/dut-upload-result \
-         -w 'upload HTTP %{http_code}' http://$RIP$ENDPOINT >> $LOG 2>&1
-    echo "" >> $LOG; echo "$(date) UPLOAD DONE" >> $LOG
-    exit 0
+  code=$(curl -m 2 -s -o /tmp/dut-probe-body -w '%{http_code}' http://$RIP/ 2>/dev/null)
+  if [ "$code" = "$EXPECT" ]; then
+    if [ -n "$SIGNATURE" ] && ! grep -q "$SIGNATURE" /tmp/dut-probe-body 2>/dev/null; then
+      echo "$(date) probe: HTTP $code but signature '$SIGNATURE' absent - not the recovery page, waiting" >> $LOG
+    else
+      echo "$(date) RECOVERY UP (HTTP $code, signature ok) - uploading $IMG" >> $LOG
+      curl -m 400 -s -F "$FIELD=@$IMG" -o /tmp/dut-upload-result \
+           -w 'upload HTTP %{http_code}' http://$RIP$ENDPOINT >> $LOG 2>&1
+      echo "" >> $LOG; echo "$(date) UPLOAD DONE" >> $LOG
+      exit 0
+    fi
+  elif [ -n "$code" ] && [ "$code" != "000" ]; then
+    echo "$(date) probe: HTTP $code != $EXPECT - not the recovery server, waiting" >> $LOG
   fi
   sleep 2
   i=$((i+1))
@@ -78,7 +93,7 @@ def run(cmd, timeout=60, check=True, quiet=False):
 
 
 def ssh(rig, cmd, timeout=60, check=True):
-    return run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", rig, cmd],
+    return run(["ssh", *ssh_opts(timeout=10, batch=True), rig, cmd],
                timeout=timeout, check=check, quiet=True)
 
 
@@ -144,8 +159,12 @@ def main():
     ssh(args.rig, f"ip addr add {oip}/24 dev {args.bay} 2>/dev/null; true")
 
     # 3. Recovery server already live? (blinking red = someone already did the dance)
+    expect = str(r.get("probe_expect_status", 200))
+    signature = str(r.get("probe_page_signature", "") or "")
+    # Same #273 gate on the interactive path: the expected status (and
+    # signature, when configured) — not any non-000 response.
     live = ssh(args.rig, f"curl -m 2 -s -o /dev/null -w '%{{http_code}}' http://{rip}/")
-    if live not in ("000", ""):
+    if live == expect:
         print(f"[3/6] recovery server ALREADY LIVE (HTTP {live}) — flashing now")
     else:
         print("[3/6] recovery server not responding (normal while wedged)")
@@ -156,12 +175,15 @@ def main():
 
     # 4. Stage image + watcher (idempotent).
     print(f"[4/6] staging image {args.image}")
-    run(["scp", "-O", "-q", args.image, f"{args.rig}:/tmp/dut-recovery.bin"])
+    run(["scp", "-O", "-q", *ssh_opts(timeout=10), args.image,
+        f"{scp_user_at(args.rig)}:/tmp/dut-recovery.bin"])
     script = (WATCHER.replace("__RIP__", rip)
                      .replace("__ENDPOINT__", r["upload_endpoint"])
                      .replace("__FIELD__", r["upload_field"])
+                     .replace("__EXPECT__", str(r.get("probe_expect_status", 200)))
+                     .replace("__SIGNATURE__", str(r.get("probe_page_signature", "") or ""))
                      .replace("__LOOPS__", "600"))  # 20 min
-    run(["ssh", "-o", "BatchMode=yes", args.rig,
+    run(["ssh", *ssh_opts(batch=True), args.rig,
          f"cat > /tmp/dut-autoflash.sh <<'WEOF'\n{script}WEOF\n"
          "chmod +x /tmp/dut-autoflash.sh; "
          "pkill -f '[d]ut-autoflash' 2>/dev/null; "
@@ -202,7 +224,7 @@ def main():
         time.sleep(15)
     else:
         print(f"  WARNING: {dut_ip} not serving HTTP yet — check manually")
-    adopt = run(["ssh", "-J", args.rig, "-o", "BatchMode=yes",
+    adopt = run(["ssh", "-J", args.rig, *ssh_opts(batch=True),
                  "-o", "StrictHostKeyChecking=accept-new",
                  f"root@{dut_ip}",
                  "ubus call system board | grep -E '\"model\"|\"version\"'; "
@@ -215,7 +237,7 @@ def main():
     print("  " + adopt.replace("\n", "\n  "))
     if args.pubkey:
         pub = open(os.path.expanduser(args.pubkey)).read().strip()
-        run(["ssh", "-J", args.rig, "-o", "BatchMode=yes", f"root@{dut_ip}",
+        run(["ssh", "-J", args.rig, *ssh_opts(batch=True), f"root@{dut_ip}",
              f"mkdir -p /etc/dropbear; echo '{pub}' >> /etc/dropbear/authorized_keys; "
              "chmod 600 /etc/dropbear/authorized_keys; echo KEY-INSTALLED"])
     mac = ssh(args.rig, f"ip neigh show dev {args.bay} | grep {dut_ip} "
