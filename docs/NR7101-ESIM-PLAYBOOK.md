@@ -1,9 +1,25 @@
 # NR7101 eSIM Playbook — OpenWrt + silent.link/nadanada on a 9eSIM, reader-free
 
+> **Deployment counterparts:** the supported SIM modes — local 9eSIM,
+> physical ice+ card, and an Android phone over Bluetooth SAP — are in
+> [NR7101-SIM-MODES.md](NR7101-SIM-MODES.md). That guide owns the UCI plans,
+> the phone pairing/permissions and the recovery steps; this playbook is the
+> eSIM download/enable deep dive.
+
 **The pitch:** provision a current OpenWrt image on the Zyxel NR7101, then buy
-and provision eSIM profiles (silent.link, nadanada) onto a physical **9eSIM
+and provision eSIM profiles (nadanada $0.99, silent.link) onto a physical **9eSIM
 (ECP3 eUICC)** seated in the NR7101's SIM slot — **using only the NR7101's own
-modem as the smartcard reader**. No external reader, no SIM removal. The
+modem as the smartcard reader**. No external reader, no SIM removal.
+
+**Free profiles are production profiles, not test profiles**: the "free"
+options (BetterRoaming, Speedtest Travel) are real commercial profiles with
+zero data entitlement — they connect to a real tower, get a real IP, resolve
+DNS, then block data transit until you buy a plan through the provider's
+account/payment page. They prove the chain (card → transport → auth →
+download → install → enable → attach) but don't give you internet. The
+cheapest real data test is **nadanada $0.99**. See
+[nr7101/NR7101-ZERO-TO-DATA.md](nr7101/NR7101-ZERO-TO-DATA.md) §Stage 4
+for the full profile-source table. The
 profile download + enable path is **proven end-to-end on hardware**
 (nadanada, 2026-10-23); the silent.link payment→activation flow is automated
 and its audit is linked below.
@@ -13,6 +29,32 @@ able to provision the latest OpenWrt and get silentlink/nadanada working on a
 9esim using only the card reader in the nr7101" — this is the map. Everything
 below cites the exact commits that were tested and separates them from
 improvements that landed since and are still pending hardware re-validation.
+
+## Gate 0 — card state, BEFORE anything else (2026-11-24)
+
+**Species lesson (paid for with a lost profile):** when a modem dies
+mid-UIM-session, it can drive VALID destructive profile operations on the
+way down — during a 2026-11 incident the dying modem executed three ES10c
+DeleteProfile ops through the still-open session, and the seated eUICC
+carried them out. The paid profile was lost conclusively (single-use
+activation code consumed; SGP.22 has no un-delete). The card itself
+survived HEALTHY (ISD-R, crypto, and cert chain all fine afterward).
+
+What this means for you:
+
+1. **Diff the card state before and after every session** — profile map
+   vs expectation (`lpac profile list` / `wwandctl sims`). A silent
+   profile-store wipe is a real failure mode and diffing is the only
+   detector.
+2. **Never seat an eUICC in a modem that is not just-proven-stable**, and
+   never mid-experiment. An abnormal session termination is not
+   necessarily passive — the card may execute whatever the dying modem
+   sends.
+3. **A wiped card is not a dead card.** "No profiles / placeholder ICCID"
+   after an incident is consistent with a fully healthy ISD-R; recovery is
+   re-provisioning (activation code), not card repair.
+4. Species-level card-state gate: [MODEM-AS-READER-PLAYBOOK.md](MODEM-AS-READER-PLAYBOOK.md)
+   §"Universal gates" gate 0 — run it first on every card, every time.
 
 ## The chain
 
@@ -25,12 +67,51 @@ improvements that landed since and are still pending hardware re-validation.
     9eSIM (ECP3 eUICC) ◄──── AT+CSIM ◄──── modem AT tty (/dev/ttyUSBx)
     seated in the NR7101 modem              OpenWrt (built by conwrt)
 
-## Transport decision — SSH now, on-device Rust later
+## Transport decision — on-device lpac (at_csim) now; ssh:// was 24.10-era and is REMOVED
 
-**Chosen (2026-10-24): `ssh://` exec transport** (ifd-modemifd v3.5, PR #22,
+**CURRENT (2026-11-20+): on-device `lpac` with `LPAC_APDU=at_csim`** —
+lpac runs ON the router, driving the modem's own AT tty directly. No
+host-side relay, no stty, no socat, no network in the card path. The
+HTTP leg (SM-DP+ download) uses the esim-http-relay (lpac
+`LPAC_HTTP=stdio` piped through an interneted host) when the router has
+no data of its own. Full matrix: conwrt-bench `docs/nr7101/REMOTE-ESIM-TOOLBOX.md`.
+
+> **The `ssh://` transport below is 24.10-era and BROKEN on 25.12.x**
+> (#856): the busybox relay requires `stty` (absent on 25.12.x default
+> images — the tty stays canonical+echo, producing AT ERROR storms),
+> `timeout` (absent — no watchdog), and the docs' `opkg` snippets
+> predate the apk era. The section is kept for the historical record
+> and for 24.10.x units that still carry the applet.
+
+**Historical: `ssh://` exec transport** (ifd-modemifd v3.5, PR #22,
 `a02d669`). The driver opens a BatchMode, host-key-pinned dropbear session
-and execs a busybox relay (`stty -F <tty> raw -echo; exec 3<><tty>;
+and execs a busybox relay (`stty -F <tty> raw -echo; exec 3<><tty;
 cat <&3 & exec cat >&3`) that owns the modem AT tty directly.
+> **ifd-modemifd is NOT deprecated** — it's a separate project
+> (Amperstrand/ifd-modemifd) that remains useful for PC/SC tooling
+> (pySim, OpenSC), non-eSIM smartcards, other modem species, and
+> 24.10.x targets. It's just no longer the recommended transport for
+> THIS workflow (NR7101 + 9eSIM + 25.12.x) — see
+> [MODEM-AS-READER-PLAYBOOK.md](MODEM-AS-READER-PLAYBOOK.md) §"ifd-modemifd's
+> ongoing role" for the full boundary.
+
+### The driver rule (2026-12-01 — learned from a replication's failed paid attempt)
+
+**Use `LPAC_APDU=at_csim` (AT+CSIM) for the NR7101 eSIM spike. Not `at` (AT+CGLA).**
+
+- Upstream marks the `at` backend **"FOR DEMO PURPOSES ONLY"** and plans its
+  **removal in lpac 3.0** (estkme-group/lpac#479); the maintainers are actively
+  hardening `at_csim` (#482, #471, #468). The AT-only static build carries both.
+- **The proof is on `at_csim`**: the production install this playbook documents
+  (7823 B IDEMIA BPP, install `code:0`) ran on it. A replication using `at`
+  for the same install **failed at `loadBoundProfilePackage` with
+  `unknown,unknown`** — the `at` driver sends each 255-byte STORE DATA block as
+  a ~530-character `AT+CGLA` line, and the RG502Q's CGLA path is not the
+  verified carrier for those blocks. **`at` passes reads** (`chip info`,
+  `profile list`) — which proves nothing about the load. The long-block
+  behavior of `at` on this modem is unverified; treat it as the legacy/demo
+  fallback only.
+- The public harness (`tools/nadanada/`) already hardcodes `at_csim`.
 
 Why this beats the alternatives:
 
@@ -46,6 +127,20 @@ multiplexing — keep exactly one reader open); a new SSH handshake per
 reconnect (fine at pcscd cadence); the pinned `/dev/ttyUSBx` can go stale
 when the modem shuffles ports (re-pin or probe after modem resets — the
 port-shuffle finding is in ifd-modemifd's README).
+
+> **25.12.x note (2026-11-26): the APDU and HTTP legs can be split.** `lpac`'s
+> APDU driver and HTTP driver are independent, so a router with **no WAN** can
+> still provision: keep `LPAC_APDU=at_csim` on the router against the local tty
+> (fast — **`at_csim`, not `at`: see the driver rule below**), and set
+> `LPAC_HTTP=stdio` so only the HTTPS bodies are relayed to a
+> host that has internet. `driver/http/stdio.c` is always compiled in and
+> speaks a small JSON protocol, so the AT-only static build already contains
+> it — no curl, no NAT, no fleet uplink, and the router's wrong clock stops
+> mattering because TLS terminates on the host. Do **not** tunnel the APDU
+> instead: a profile transfer is hundreds of APDUs at the modem's 8 s dwell and
+> will not finish over an ssh pty. Detail and the relay driver:
+> `docs/NR7101-HANDOVER-2026-11-26.md`; the hang that makes transport choice
+> urgent is issue #862.
 
 **The destination: run it all on the router.** The end state is pcscd +
 ifd-modemifd on the NR7101 itself, opening `/dev/ttyUSBx` directly — no
@@ -70,6 +165,45 @@ impl is built.
 | pcscd IFD driver (the reader) | Amperstrand/ifd-modemifd | **`3a475eb` (v4.0)** | **Full SGP.22 profile download + enable + notification through the modem reader, one-shot, ~60 s, zero transport errors** (nadanada → 9eSIM). Plus: pySim-shell full-card soak (~60 EFs), 300/300 small-APDU, 150/150 BPP-shaped STORE DATA. See its README "Status" evidence table |
 | silent.link checkout/payment automation | Amperstrand/silentlink-lib | `acddfc1` | BTC-LN checkout flow (stock→fee→trocador→discount→checkout→BTCPay status polling) + `parse_order.sh` (activation code) + `provision_order.sh`. **First hardware run pending** (audit: `docs/BENCH-GAP-REPORT.md` in that repo once merged) |
 | The card | — | 9eSIM (ECP3 eUICC) | a paid nadanada profile downloaded + enabled through the modem reader, registered and passing live traffic (the physical card's current profile/allowance state is unit-level — track it in the operator's private registry, not here) |
+
+## Tested state — the 2026-11-29 campaign (lpac split transport, production SM-DP+)
+
+A second full-chain hardware validation, this time through the **on-device
+lpac + `LPAC_HTTP=stdio` host relay** (the transport this playbook's "current"
+section prescribes) against a **production IDEMIA SM-DP+** with a real
+purchased profile:
+
+| Component | Repo | Tested state | What was proven |
+|---|---|---|---|
+| lpac | Amperstrand/lpac @ `a78a498` (branch `converge/no-cancel-plus-replay` — the formal convergence of the fork's two lines; the live-fire binary was the same feature set, MSS 255 disassembly-proven) | the 9-spec-fix build + the order-preserving no-cancel + the `-b` replay | **install `code:0` on a real production BPP (7.8 kB) at MSS 255** (proven by disassembly of the deployed libeuicc.so, not just the source claim); PIR delivered (204 acks, `-r` semantics documented); the address verification vs the GSMA bundle through lpac's own HTTP driver; the IMEI carried+accepted in initiateAuth |
+| The transport | conwrt-bench `tools/esim-http-relay/relay.py` + the GSMA CA bundle | live all night | mutual auth → BPP → install → PIR, production IDEMIA, twice |
+| Optional direct path | conwrt-bench `tools/build-openssl-libcurl-mipsel.sh` | hardware-proven | an OpenSSL-backed `libcurl.so.4` (deployed via `LD_LIBRARY_PATH`, reversible) re-opens on-router verified TLS to production SM-DP+ |
+| Purchase tooling | conwrt-bench `tools/nadanada-buy.py` | live (Lightning, 43 s to paid) | the vendor's public OpenAPI → checkout → bolt11 QR → poll → activation code |
+
+Species-level operational rules from that campaign (all live-paid-for;
+unit-level evidence lives in the operator's private bench repo):
+
+1. **The stock 25.12 mipsel mbedTLS cannot parse ECDSA-signed certificates**
+   (X.509 `-0x2080`) — and every production SM-DP+ chain is GSMA-mandated
+   ECDSA. The stock stack cannot do on-router TLS to ANY production SM-DP+,
+   even with verification disabled. The split-transport relay is
+   architecturally required; the openssl-libcurl build above is the optional
+   on-router alternative. (#921)
+2. **Treat `getBoundProfilePackage` as the activation code's point of no
+   return**: failures BEFORE the BPP fetch leave the code fully usable;
+   failures after it should be assumed spent (live evidence both directions).
+3. **The eUICC channel-wedge (SW=6A81)** — leaked logical channels from
+   AT-timeout'd sessions block both the AT and QMI paths and survive warm
+   reboots. Recovery: the SIM slot toggle (slot 2 → 45 s → slot 1; the card
+   cold re-powers and re-registers in ~60 s).
+4. **`lpac notification process` needs `-r` to REMOVE** — without it the PIR
+   is delivered (204) but stays on the card's queue forever (upstream design
+   that every operator hits).
+5. **The enable leaves the modem's USIM session stale** ("card error") —
+   a router `reboot` (never `AT+CFUN=1,1`) re-reads the card and brings the
+   data session up.
+6. **A settle gap (~10 s between lpac process exits) avoids the AT
+   channel-open contention class**; back-to-back sessions flaked twice live.
 
 The card-safety doctrine that governed that run (and must govern yours):
 Amperstrand/ccid-firmware-rs `AGENTS.md` §"Card-Handling Doctrine" — never
@@ -152,8 +286,12 @@ conformance tests, the sacrificial-SIM suite + `validate.sh` split (Class-A
 zero-risk vs eSIM-provisioning gate), release-gate docs, silentlink-lib
 bench-gap audit.
 
-## Current bench state / known gaps (2026-10-24)
+## Current bench state / known gaps
 
+- **(2026-11-24) Card-state discipline is Gate 0 above** — the specimen
+  card's profile store was wiped by modem-driven deletes during a modem
+  death (paid profile lost; card healthy and since re-proven end-to-end).
+  The items below this line are the 2026-10-24 record, kept for history.
 - The NR7101's AT bridge is **down right now** (unit was reconfigured during
   unrelated failover testing; no socat service running). Step 2 restores it.
 - Dual-SIM slot switch command for this RG502Q-EA firmware: identify via
@@ -172,3 +310,126 @@ bench-gap audit.
 4. conwrt `docs/NR7101-FLEET.md` + `recipes/zyxel/nr7101/notes.md`.
 5. ccid-firmware-rs `AGENTS.md` — the card-safety doctrine, before any
    hardware session.
+
+## The current-flow runbook (2026-11-30 — everything needed, public-only)
+
+> **For the remote-unit lane (felixfelix-bot) and anyone without the private
+> bench repo**: this section + the lpac fork's releases + the linked issues
+> are the COMPLETE kit. Nothing below requires private material.
+
+### 0. The binary — fetch it, don't build it
+
+The formal convergence build is a public release on the fork:
+
+```
+gh release download v2.3.0-amperstrand-converge-a78a498 \
+  --repo Amperstrand/lpac --pattern '*.tar.gz'
+tar -xzf lpac-25.12.5-ramips-mt7621-mipsel.tar.gz -C /   # on the router
+```
+
+MSS 255, the ES10b debug (`LPAC_DEBUG_ES10B=1`), the order-preserving
+no-cancel, the `-b` replay, the 9 spec fixes. Verify after install with the
+cheap read (below) BEFORE any profile operation.
+
+### 1. The gates (in order — each is free)
+
+```sh
+# the cheap read: proves APDU + transport before anything costs anything
+ssh root@<router> 'LPAC_APDU=at_csim LPAC_APDU_AT_HEX=UPPER \
+  LPAC_APDU_AT_DEVICE=/dev/ttyUSB2 lpac profile list'
+```
+
+- **Settle ≥10 s between lpac invocations** (back-to-back sessions on the
+  modem tty flake — the channel-open AT-timeout class, hit repeatedly).
+- **A failed cheap read with `SW=6A81` or a silent AT port = the channel
+  wedge** — recover BEFORE proceeding (the ladder, §5).
+
+### 2. The purchase (nadanada, no KYC, Lightning)
+
+Manual: https://nadanada.me/esim → pick the $0.99 data plan → Lightning at
+checkout → pay → the activation code (`LPA:1$…$…`) appears. The vendor's
+API is public (`/api/v2/openapi.json`) if you want to automate; the flow is
+POST /esim/purchase → bolt11 → pay → POST /esim/complete.
+
+### 3. The download (the split transport)
+
+APDU on-router + HTTP relayed to an interneted host (`LPAC_HTTP=stdio`);
+the host relay does TLS against the GSMA RSP2 Root CI1 (pin the SPKI or
+use the CA bundle — the default system store CANNOT verify the SM-DP+
+chain).
+
+```sh
+lpac profile download -s <smdp> -m <matching-id> -i <imei>
+# the IMEI is readable via: ubus call wwand status | grep imei
+```
+
+**THE CONSUMPTION RULE**: with this build, failures before
+`getBoundProfilePackage` leave the code usable (the order is preserved);
+after the BPP fetch, assume spent. Never run a paid download on an unfixed
+lpac (auto-cancel terminal-kills the order — conwrt #896).
+
+### 4. After the install
+
+```sh
+lpac notification process -a -r   # deliver the PIRs AND remove them (-r is mandatory)
+lpac profile enable <iccid>       # then:
+reboot                            # the enable leaves the modem's USIM session stale
+                                 # ("card error"); the reboot re-reads the card.
+                                 # NEVER AT+CFUN=1,1 (the crash-loop class)
+```
+
+### 5. The recovery ladder (the wedge classes, proven)
+
+1. `AT+CCHC=<n>` — close an orphaned logical channel (the targeted fix;
+   the signature: `AT+CCHO` → plain ERROR while latched)
+2. `wwandctl reattach` — QMI detach/re-attach (no full reset)
+3. Router `reboot` — clears the modem's UIM state, NOT the card's channel state
+4. **The SIM slot toggle** — the full recovery: `uci set
+   network.wwmodem_auto.sim_slot="2"; uci commit network; ubus call wwand
+   reload` → 45 s → back to `"1"` → reload. The card cold re-powers; both
+   channel and session state clear; re-registration ~60 s.
+
+The tooling hygiene that prevents the wedge: never `kill -9` an lpac
+session (SIGTERM first — every SIGKILL mid-session risks an orphan);
+the `tmo` tool (conwrt #913) is the right shape for images without `timeout`.
+
+### The line's real capacity (2026-11-30, measured)
+
+A single-stream speedtest on this line reads ~2 Mbps — **that is a
+TCP-window/RTT artifact (~780 ms RTT), not the line's capacity**. Parallel
+streams scale to broadband class: 4 concurrent = ~72 Mbps, 8 = ~115 Mbps
+(still scaling). Any throughput-critical flow (bulk transfer, a workload,
+a deliberate drain) must run MULTI-STREAM. Other measured facts: v4-only
+PDP (no global IPv6), CGNAT (100.102.x wwan → the 51.198.x public pool,
+session-stable), clean DNS (proper NXDOMAIN, no captive-portal hijack),
+MTU 1388 (the QMAP overhead).
+
+### Where the evidence lives (all public)
+
+- conwrt #919 (the unblock thread), #896 (the cancel-semantics
+  reconciliation), #912 (the wedge classes + the recovery ladder), #866/
+  #865/#862 (the lpac bug closures), #921 (the mbedTLS/ECDSA species
+  finding), #923 (the ubus IMEI path)
+- The fork's release notes (this build's exact contents)
+
+## The data-line accounting observation points (species-level, 2026-11-30)
+
+For studying how the provider's data accounting compares with reality, the
+NR7101 exposes these independent ledgers (the design is that each isolates
+a different drift source):
+
+- **A**: the vendor's quota API — the provider's CDR accounting (lags ~1 h)
+- **B**: `wwand0` (the netifd device) — the OS's demuxed IP byte counters
+- **B′**: `wwan0` (the raw QMAP parent) — the modem/USB-transport view; B′−B
+  = the aggregation framing overhead (measured ~0.7% live)
+- **C**: dedicated nft `quota_ledger_*` chains — the IP bytes BY CLASS
+  (forwarded up/down vs router-local up/down)
+- **D**: the urb transfer count (`wwandctl status`) — the USB-activity proxy
+- **E**: conntrack per-flow counters — the WHO (which connections)
+
+**Species finding**: the modem's own QMI WDS per-call counters
+(`GET_PACKET_STATISTICS` rx/tx_bytes_ok) are **architecturally zero** on this
+modem family (the QMAP/rmnet offload bypasses them; wwand's context monitor
+latches its netdev fallback — see its source comments). Do not build an
+accounting flow on them; the QMAP parent (B′) is the closest-to-modem ledger
+that counts.
