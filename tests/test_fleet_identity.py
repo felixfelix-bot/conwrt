@@ -11,10 +11,16 @@ Locks three things:
 
 from __future__ import annotations
 
+import pytest
 import re
 import subprocess
 import sys
 from pathlib import Path
+
+# The Rust `conwrt` binary as a session fixture: target dir resolved through
+# cargo metadata, always rebuilt incrementally. Imported from the parity
+# harness, not re-rolled here (conwrt#949).
+from test_parity_rust_models import conwrt_bin  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -195,3 +201,32 @@ class TestUseCase:
         )
         assert r.returncode == 0, r.stderr
         assert r.stdout == f"{root_password(MAC, SALT)}|{wifi_password(MAC, SALT)}"
+
+
+class TestRustCanonicalCrossCheck:
+    """The Rust implementation (conwrt-core::identity, `conwrt
+    fleet-derive`) is the CANONICAL derivation; this module is the
+    deprecated v1 reference. Pin their agreement so the deprecation
+    can never silently fork."""
+
+    def test_rust_fleet_derive_matches_python_v1(self, conwrt_bin):  # noqa: F811
+        # conwrt#949: this used to skip whenever ./target/debug/conwrt was
+        # absent. On a host whose cargo config redirects the target dir that
+        # is always, so the pin only ran when an alphabetically earlier
+        # harness happened to build first. Same contract as every other Rust
+        # cross-check now: always build; a failed build fails, it never skips.
+        r = subprocess.run(
+            [str(conwrt_bin), "fleet-derive", "--mac", MAC, "--salt", SALT,
+             "--hostname-prefix", "nr7101", "--network", "fleet"],
+            capture_output=True, text=True, timeout=30,
+        )
+        assert r.returncode == 0, r.stderr
+        fields = dict(
+            line.split(None, 1) for line in r.stdout.splitlines() if " " in line
+        )
+        assert fields["root_v1"] == root_password(MAC, SALT)
+        assert fields["wifi_v1"] == wifi_password(MAC, SALT)
+        assert fields["hostname"] == hostname(MAC, "nr7101")
+        # v2 exists and differs from v1 (versioned domain separation).
+        assert fields["root_v2"] != fields["root_v1"]
+        assert len(fields["root_v2"]) == 20
