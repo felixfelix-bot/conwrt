@@ -25,10 +25,12 @@ use alloc::vec::Vec;
 pub mod capability;
 pub mod fingerprint;
 pub mod identify;
+pub mod identity;
 pub mod mock;
 pub mod plan;
 pub mod ssh;
 pub mod state;
+pub mod uboot_env;
 // Cross-implementation parity harness (Rust half); see
 // tests/test_parity_rust_plan.py for the Python half.
 #[cfg(any(test, feature = "parity-fixture"))]
@@ -40,7 +42,7 @@ pub use identify::{MatchKind, ModelMatch, identify_by_mac};
 pub use mock::MockProber;
 pub use plan::{
     Plan, PlanOp, Profile, ServiceAction, SqmProfile, UciValue, Unsupported, VerificationCheck,
-    plan_profile, render_shell,
+    plan_profile, plan_profile_for_device, render_shell,
 };
 pub use ssh::{
     HostKeyView, MemoryTrustStore, Refusal, RefusalReason, TrustDecision, TrustMode, TrustedHow,

@@ -195,8 +195,13 @@ def upload(image_path: str, endpoint: str, field: str = "firmware",
                         page.wait_for_selector("input[type=file]", timeout=10000)
                         log(f"attempt {attempt}: form ready ({target})")
                         break
-                    except Exception as e:  # noqa: BLE001 — retry ladder is the point
-                        transcript.append(str(e).splitlines()[0])
+                    except Exception as e:
+                        # an exception whose str() is empty would crash
+                        # splitlines()[0] (found by the fake-playwright
+                        # driver tests: bare TimeoutError()) — degrade to
+                        # the exception class name instead.
+                        transcript.append(str(e).splitlines()[0] if str(e)
+                                          else type(e).__name__)
                         log(f"attempt {attempt} failed: {str(e)[:110]}")
                 else:
                     transcript.append("recovery page never loaded")
@@ -213,7 +218,7 @@ def upload(image_path: str, endpoint: str, field: str = "firmware",
                     page.wait_for_load_state("load", timeout=timeout * 1000)
                     body = page.content()[:200].replace("\n", " ")
                     transcript.append(f"page: {body}")
-                except Exception as e:  # noqa: BLE001 — mid-flash endings land here
+                except Exception as e:
                     transcript.append(f"post-upload wait: {str(e)[:110]}")
                 return classify_outcome("\n".join(transcript))
             finally:
