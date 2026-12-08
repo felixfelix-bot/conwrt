@@ -13,6 +13,7 @@ import argparse
 import hashlib
 import json
 import logging
+import os
 import sys
 import time
 import urllib.error
@@ -35,7 +36,11 @@ from profile.render import print_plan
 REPO_ROOT = Path(__file__).resolve().parent.parent
 IMAGES_DIR = REPO_ROOT / "images"
 
-ASU_BASE = "https://sysupgrade.openwrt.org"
+ASU_BASE = os.environ.get("CONWRT_ASU_BASE", "https://sysupgrade.openwrt.org")
+# CVE-2024-54143 class: the public ASU server had build-artifact poisoning via
+# truncated-hash + command injection. Set CONWRT_ASU_BASE to a self-hosted
+# instance or imagebuilder for fleet work; every image is sha-pinned locally
+# regardless (bench research 2026-11-10, conwrt-bench #166).
 ASU_BUILD_URL = f"{ASU_BASE}/api/v1/build"
 ASU_STORE_URL = f"{ASU_BASE}/store"
 LATEST_VERSIONS_URL = f"{ASU_BASE}/json/v1/latest.json"
@@ -215,6 +220,18 @@ def cmd_request(args: argparse.Namespace) -> int:
     password: Optional[str] = args.password
     wan_ssh: bool = args.wan_ssh or cfg.wan_ssh
     tofb: bool = args.tofb or cfg.tofb
+    lan_ip_flag: Optional[str] = getattr(args, "lan_ip", None)
+    if lan_ip_flag:
+        # fail fast, before any ASU submission — same guard as the
+        # sysupgrade overlay path (#828 parity)
+        import ipaddress as _ipa
+        try:
+            if _ipa.ip_address(lan_ip_flag).version != 4:
+                raise ValueError("not IPv4")
+        except ValueError as exc:
+            logger.error("--lan-ip must be an IPv4 literal, got %r (%s)",
+                         lan_ip_flag, exc)
+            return 1
 
     if not ssh_key_path:
         if cfg.ssh_public_key_path:
@@ -272,10 +289,28 @@ def cmd_request(args: argparse.Namespace) -> int:
         tofb=tofb,
         extra_pub_keys=extra_pub_keys,
         disable_dhcp=cfg.disable_lan_dhcp,
+        lan_ip=lan_ip_flag or "",
     )
     defaults_script = plan.asu_defaults_script()
     ssh_key_cleaned = plan.ssh_key_cleaned
     ssh_key_source = plan.ssh_key_source
+
+    netconsole_target = getattr(args, "netconsole", None)
+    if netconsole_target:
+        # Remote kernel+userspace log streaming via logd (uci log_ip): the
+        # PROVEN path — logd captures the kernel ring from preinit and the
+        # logread forwarder ships it to the receiver. The modules.d
+        # netconsole approach this replaces NEVER worked live: netconsole's
+        # config is a core_param (kernel command line only), so a modprobe
+        # arg cannot configure a target — the module loads and prints
+        # "network logging started" while forwarding nothing (found by
+        # live-testing a baked image 2026-11-28).
+        defaults_script = (defaults_script or "") + f"""
+uci set system.@system[0].log_ip='{netconsole_target}'
+uci set system.@system[0].log_port='514'
+uci commit system
+"""
+        logger.info("remote log streaming baked: logd -> %s:514 (kernel+userspace)", netconsole_target)
 
     if getattr(args, "dry_run", False):
         print_plan(plan)
@@ -283,6 +318,7 @@ def cmd_request(args: argparse.Namespace) -> int:
         extras = list(cfg.extra_packages)
         if packages_str:
             extras += [p.strip() for p in packages_str.split(",") if p.strip()]
+
         packages_to_send = list(dict.fromkeys(plan.all_packages() + extras))
         remove = plan.all_packages_remove()
         for r in remove:
@@ -318,6 +354,8 @@ def cmd_request(args: argparse.Namespace) -> int:
     extras = list(cfg.extra_packages)
     if packages_str:
         extras += [p.strip() for p in packages_str.split(",") if p.strip()]
+    if netconsole_target:
+        extras.append("kmod-netconsole")
     combined = list(dict.fromkeys(plan.all_packages() + extras))
     remove = plan.all_packages_remove()
     if remove:
@@ -760,12 +798,26 @@ def main() -> int:
         help="Path to SSH public key (default: [ssh].key from config.toml, then ~/.ssh/id_ed25519.pub)",
     )
     p_request.add_argument(
+        "--lan-ip", default=None,
+        help="Pin this image's LAN IPv4 address (baked as a first-boot "
+             "uci-default; beats config.toml's static IP and overrides "
+             "mac-hash for THIS request — the mac-hash default itself is "
+             "never a flag away from device-side derivation)",
+    )
+    p_request.add_argument(
         "--password", default=None,
         help="Root password to set on first boot",
     )
     p_request.add_argument(
         "--wan-ssh", action="store_true",
         help="Open SSH on WAN (requires --ssh-key, forces key-only auth)",
+    )
+    p_request.add_argument(
+        "--netconsole", default=None, metavar="RECEIVER_IP",
+        help="Bake remote log streaming into the image (logd kernel+userspace "
+             "via uci log_ip -> RECEIVER_IP:514 — the serial-free boot "
+             "debugger from preinit onward; the receiver needs a UDP/514 "
+             "listener, e.g. scripts/bench_rsyslog_deploy.sh)",
     )
     p_request.add_argument(
         "--tofb", action="store_true",

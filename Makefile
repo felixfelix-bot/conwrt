@@ -2,7 +2,7 @@ SHELL := /bin/bash
 SCRIPTS_DIR := scripts
 SCHEMAS_DIR := schemas
 
-.PHONY: help lint typecheck validate-schemas validate-models init run-step redact validate commit-run test test-live smoke ci ipk clean integration bench e2e labgrid-check labgrid-test MODEL ?= RELEASE ?= detect flash flash-uboot source-image recovery sta rust-ci rust-test rust-nostd-parity
+.PHONY: help lint typecheck validate-schemas validate-models check-pins gen-status init run-step redact validate commit-run test check-bats test-live smoke ci ipk clean integration bench e2e labgrid-check labgrid-test MODEL ?= RELEASE ?= detect flash flash-uboot source-image recovery sta rust-ci rust-test rust-nostd-parity openwrt-toolchain-check
 
 help: ## Show this help
 	@echo "Usage: make [target] [ARGS='...']"
@@ -11,10 +11,18 @@ help: ## Show this help
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | \
 		awk 'BEGIN {FS = ":.*?## "}; {printf "  %-18s %s\n", $$1, $$2}'
 
-lint: ## Run ruff and shell script syntax checks
+lint: ## Run ruff, severity-gated shellcheck (when installed), and shell syntax checks
 	@echo "Running ruff..."
 	@ruff check scripts tests
-	@echo "Linting shell scripts..."
+	@echo "Running shellcheck (severity=error) over scripts/ + recipes/ + tests/smoke.sh + tools/nadanada/..."
+	@if command -v shellcheck >/dev/null 2>&1; then \
+		shellcheck --severity=error $(SCRIPTS_DIR)/*.sh $(SCRIPTS_DIR)/lib/*.sh $(SCRIPTS_DIR)/conwrt-lite/lib/*.sh recipes/*/*.sh recipes/*/*/*.sh tests/smoke.sh tools/nadanada/*.sh 2>/dev/null \
+			|| { echo "FAIL: shellcheck findings at severity=error (see above)"; exit 1; }; \
+		echo "  OK: no severity=error findings"; \
+	else \
+		echo "  SKIP: shellcheck not installed (CI installs it; local boxes may not have it)"; \
+	fi
+	@echo "Linting shell scripts (scripts/ with bash -n; tools/nadanada/ with the shell each one names)..."
 	@FAIL=0; \
 	for f in $(SCRIPTS_DIR)/*.sh $(SCRIPTS_DIR)/lib/*.sh; do \
 		if [ -f "$$f" ]; then \
@@ -24,6 +32,15 @@ lint: ## Run ruff and shell script syntax checks
 			else \
 				echo "  OK: $$f"; \
 			fi; \
+		fi; \
+	done; \
+	for f in tools/nadanada/*.sh; do \
+		case "$$(head -n 1 "$$f")" in *bash*) sh=bash ;; *) sh=sh ;; esac; \
+		if ! "$$sh" -n "$$f"; then \
+			echo "FAIL: $$f ($$sh -n)"; \
+			FAIL=1; \
+		else \
+			echo "  OK: $$f ($$sh -n)"; \
 		fi; \
 	done; \
 	if [ "$$FAIL" -ne 0 ]; then exit 1; fi
@@ -43,6 +60,12 @@ validate-schemas: ## Compile all JSON schemas with ajv-cli@5
 		fi; \
 	done; \
 	if [ "$$FAIL" -ne 0 ]; then exit 1; fi
+
+gen-status: ## Regenerate the README's self-documenting test-status block
+	python3 scripts/gen_status.py
+
+check-pins: ## OpenWrt version-pin audit (SSOT layering: docs/version-pins-ssot.md)
+	python3 scripts/check_version_pins.py
 
 validate-models: ## Validate all models/*.json against schemas/model.schema.json
 	@python3 scripts/validate_models.py
@@ -121,15 +144,19 @@ test: ## Fast unit tier (~1 min): excludes QEMU-backed integration tests, live A
 	@pytest tests -m "not integration and not bench and not live" --timeout=120 --timeout-method=signal
 	@pytest tests/integration/test_use_cases_dry_run.py -q
 	@$(MAKE) smoke
-	@if command -v bats >/dev/null 2>&1; then \
-		bats tests/*.bats; \
-	else \
-		echo "bats-core is not installed; skipping bats tests (smoke still ran)"; \
-	fi
+	@$(MAKE) check-bats
 
 test-all: ## Everything `test` runs plus QEMU integration tests inline (KVM hosts only)
 	@pytest tests
 	@$(MAKE) smoke
+	@$(MAKE) check-bats
+
+check-bats: ## Bats shell checks — shared by `test` and `test-all` (skips gracefully without bats-core)
+	@if command -v bats >/dev/null 2>&1; then \
+		bats tests/*.bats; \
+	else \
+		echo "bats-core is not installed; skipping bats tests"; \
+	fi
 
 bg-integration: ## Fire-and-forget: launch the VM suite detached; verdict lands in test-results/history.md
 	@mkdir -p test-results
@@ -165,6 +192,7 @@ ci: ## Run all hardware-safe CI checks
 	@$(MAKE) typecheck
 	@$(MAKE) validate-schemas
 	@$(MAKE) validate-models
+	@$(MAKE) check-pins
 	@$(MAKE) test
 
 labgrid-check: ## Offline labgrid cross-check: exporter.yaml vs places.json (no network; CI-safe; NOT part of ci)
@@ -179,6 +207,10 @@ test-live: ## Live VPN provider API contract tests (read-only; credential-gated 
 rust-nostd-parity: ## #227: Makefile and rust.yml must list the SAME -p crates for the no_std cross-check (guard + self-test)
 	@python3 scripts/rust_nostd_parity.py
 	@python3 scripts/rust_nostd_parity.py --self-test
+
+openwrt-toolchain-check: ## Audit scripts/openwrt-toolchain.json rust pins against the live openwrt/packages feed (network) + seeded-drift self-test
+	@python3 scripts/sdk_rust_version.py check
+	@python3 scripts/sdk_rust_version.py --self-test
 
 rust-ci: ## Rust workspace: fmt + clippy + tests + no_std cross-check (ADR-0011)
 	@$(MAKE) --no-print-directory rust-nostd-parity
