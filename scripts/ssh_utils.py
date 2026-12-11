@@ -37,6 +37,7 @@ def ssh_cmd(
     connect_timeout: int = 10,
     dropbear_target: bool = False,
     port: int | None = None,
+    user: str = "root",
 ) -> list[str]:
     cmd: list[str] = [
         "ssh",
@@ -53,7 +54,7 @@ def ssh_cmd(
         cmd += ["-p", str(resolved)]
     if key:
         cmd += ["-i", key]
-    cmd.append(f"root@{ip}")
+    cmd.append(f"{user}@{ip}")
     if isinstance(command, str):
         cmd.append(command)
     else:
@@ -89,12 +90,18 @@ def scp_cmd(
     return cmd
 
 
-def run_ssh(ip, command, key=None, connect_timeout=10, timeout=30, **kwargs):
-    """Run SSH command and return subprocess.CompletedProcess."""
+def run_ssh(ip, command, key=None, connect_timeout=10, timeout=30, user="root",
+            **kwargs):
+    """Run SSH command and return subprocess.CompletedProcess.
+
+    ``user`` defaults to root (the netboot rescue shell and every OpenWrt
+    target). Raspberry Pi OS / Ubuntu images use ``pi`` / ``ubuntu``; pass
+    ``user=`` rather than embedding it in ``ip``.
+    """
     ssh_options = kwargs.pop("ssh_options", None)
     dropbear_target = kwargs.pop("dropbear_target", False)
     cmd = ssh_cmd(ip, command, key=key, connect_timeout=connect_timeout,
-                  dropbear_target=dropbear_target)
+                  dropbear_target=dropbear_target, user=user)
     if ssh_options:
         cmd[1:1] = list(ssh_options)
     return subprocess.run(
@@ -110,3 +117,19 @@ def check_ssh(ip: str, connect_timeout: int = 3, sentinel: str = "SSH_OK") -> bo
         return r.returncode == 0 and sentinel in r.stdout
     except (subprocess.SubprocessError, OSError):
         return False
+
+
+def _read_boot_id(device_ip: str) -> str:
+    """Boot id of the system running at *device_ip*; "" when it cannot be read.
+
+    Reaches the unit the way ``check_ssh`` does (same options, no key), so
+    a unit that answers the reachability probe answers this one too.
+    """
+    try:
+        r = run_ssh(device_ip, "cat /proc/sys/kernel/random/boot_id",
+                    connect_timeout=3, timeout=8)
+    except (subprocess.SubprocessError, OSError):
+        return ""
+    if r.returncode != 0:
+        return ""
+    return (r.stdout or "").strip()
