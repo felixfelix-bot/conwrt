@@ -36,7 +36,7 @@
 //! print(r["ssh-hardening"].build_configure({}))
 //! print(r["travelmate"].build_configure({}))
 //! print(r["adguard"].build_configure({}))
-//! print(r["mesh11sd"].build_configure({"mesh_id": "testmesh"}))
+//! print(r["mesh11sd"].build_configure({"mesh_id": "testmesh", "key": "meshpass123"}))
 //! print(r["rescue-watchdog"].build_configure({"target": "192.168.105.10"}))
 //! print(r["mwan3"].build_configure({}))
 //! print(r["pbr"].build_configure({}))
@@ -75,6 +75,55 @@
 //!     "server_port": "16384",
 //!     "uuid": "0f0e0d0c-0b0a-4909-8807-060504030201",
 //! }))
+//! print(r["ap-nostr-id"].build_configure({
+//!     "npub": "npub1qqv9p7wq3zq5x2swp3jv4tdd6syr8whs",
+//!     "nsec": "nsec1qqv9p7wq3zq5x2swp3jv4tdd6syr8whs",
+//! }))
+//! print(r["tollgate"].build_configure({
+//!     "gateway_name": "net4sats",
+//!     "gateway_domain": "net4sats.lan",
+//!     "allow_lan_ssh": True,
+//!     "mint_url": "https://mint.example.com",
+//!     "lightning_address": "user@domain.com",
+//!     "price_per_minute": 5,
+//!     "upstream_usd_per_gb": 0.83,
+//!     "markup": 2.0,
+//!     "fx_sats_per_usd": 2500,
+//! }))
+//! print(r["tollgate-security"].build_configure({}))
+//! print(r["vpn-openvpn"].build_configure({
+//!     "ovpn_config": "client\nremote vpn.example.com 1194\nproto udp\nauth-user-pass",
+//!     "username": "svcuser",
+//!     "password": "svcpass",
+//! }))
+//! print(r["vpn-ivpn"].build_configure({
+//!     "account_id": "ivpn-abc123",
+//!     "upstream_gateway": "192.168.8.1",
+//! }))
+//! print(r["vpn-mullvad"].build_configure({
+//!     "account_token": "a1b2c3d4e5f6",
+//!     "upstream_gateway": "192.168.8.1",
+//! }))
+//! print(r["configurationwizzard"].build_configure({}))
+//! print(r["fips-bluetooth-rfcomm"].build_configure({}))
+//! print(r["openperf_client"].build_configure({}))
+//! print(r["openperf_server"].build_configure({}))
+//! print(r["vpn-nordvpn-ikev2"].build_configure({
+//!     "username": "svcuser",
+//!     "password": "svcpass",
+//!     "station": "193.29.107.10",
+//!     "hostname": "de500.nordvpn.com",
+//! }))
+//! print(r["vpn-node"].build_configure({
+//!     "nsec": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+//!     "endpoint_host": "vpn.example.com",
+//! }))
+//! print(r["vpn-surfshark"].build_configure({
+//!     "username": "svcuser",
+//!     "password": "svcpass",
+//!     "country": "Germany",
+//!     "upstream_gateway": "192.168.8.1",
+//! }))
 //! EOF
 //! ```
 //!
@@ -86,12 +135,15 @@
 //! bytes — must match exactly.
 
 use conwrt_core::plan::{
-    AdguardProfile, AutoSqmProfile, DohProfile, GuestWifiProfile, Mesh11sdProfile,
-    MptcpBondingProfile, Mwan3Profile, NodnsProfile, OpenClashProfile, PbrProfile, Profile,
+    AdguardProfile, ApNostrIdProfile, AutoSqmProfile, ConfigurationWizzardProfile, DdnsProfile,
+    DohProfile, FipsBluetoothRfcommProfile, GuestWifiProfile, IotProfile, Ipv6WanProfile,
+    Mesh11sdProfile, MptcpBondingProfile, Mwan3Profile, NodnsProfile, OpenClashProfile,
+    OpenPerfClientProfile, OpenPerfServerProfile, PbrProfile, Profile, RadiusNasProfile,
     RescueWatchdogProfile, SqmProfile, SshHardeningProfile, SslProfile, TetherProfile,
-    TetherVariant, TravelmateProfile, VpnNordvpnOpenvpnProfile, VpnNordvpnProfile,
-    VpnPiaOpenvpnProfile, VpnPiaProfile, WireguardClientProfile, WireguardServerProfile,
-    plan_profile, render_shell,
+    TetherVariant, TollgateProfile, TollgateSecurityProfile, TravelmateProfile, VpnIvpnProfile,
+    VpnMullvadProfile, VpnNodeProfile, VpnNordvpnIke2Profile, VpnNordvpnOpenvpnProfile,
+    VpnNordvpnProfile, VpnOpenvpnProfile, VpnPiaOpenvpnProfile, VpnPiaProfile, VpnSurfsharkProfile,
+    WireguardClientProfile, WireguardServerProfile, plan_profile, render_shell,
 };
 use conwrt_core::state::DeviceState;
 use conwrt_types::DeviceModel;
@@ -103,7 +155,7 @@ fn model_with_capabilities(caps: Option<Vec<String>>) -> DeviceModel {
     });
     let json = format!(
         "{{\"id\":\"test-model\",\"vendor\":\"Test\",\"description\":\"d\",\
-          \"openwrt\":{{\"target\":\"x/y\",\"device\":\"t,d\",\"profile\":\"t_d\",\"version\":\"24\"}},\
+          \"openwrt\":{{\"target\":\"x/y\",\"device\":\"t,d\",\"profile\":\"t_d\",\"version\":\"25.12.6\"}},\
           \"mac_oui\":[]{}}}",
         caps_json.unwrap_or_default()
     );
@@ -165,7 +217,12 @@ fn command_lines(script: &str) -> Vec<String> {
 }
 
 fn assert_plan_matches_golden(profile: Profile, golden: &str) {
-    let model = model_with_capabilities(profile.requires().first().map(|cap| vec![(*cap).into()]));
+    // Supply ALL declared capabilities, not just the first. A profile that needs
+    // two (e.g. ethernet + wifi) otherwise fails to plan with
+    // "lacks required capability", which reads as a profile bug rather than a
+    // harness one. model_with_capabilities already accepts a list.
+    let needs: Vec<String> = profile.requires().iter().map(|c| (*c).into()).collect();
+    let model = model_with_capabilities(if needs.is_empty() { None } else { Some(needs) });
     let plan = plan_profile(&DeviceState::OpenWrt, &model, &profile)
         .unwrap_or_else(|e| panic!("plan must build: {e}"));
     let rendered = render_shell(&plan);
@@ -174,6 +231,83 @@ fn assert_plan_matches_golden(profile: Profile, golden: &str) {
     assert_eq!(
         want, got,
         "rendered command lines must equal the 1.x golden byte-for-byte"
+    );
+}
+
+#[test]
+fn ddns_matches_1x_golden() {
+    assert_plan_matches_golden(
+        Profile::Ddns(DdnsProfile {
+            provider: "cloudflare".into(),
+            domain: "home.example.org".into(),
+            username: String::new(),
+            password: "tok123".into(),
+            ..DdnsProfile::default()
+        }),
+        include_str!("goldens/ddns.sh"),
+    );
+}
+
+#[test]
+fn ddns_custom_matches_1x_golden() {
+    assert_plan_matches_golden(
+        Profile::Ddns(DdnsProfile {
+            provider: "custom".into(),
+            domain: "router.example.net".into(),
+            username: "svc".into(),
+            password: "s3cr3t".into(),
+            update_url: "https://upd.example.com/nic/update?hostname=".into(),
+            check_interval: 600,
+            ..DdnsProfile::default()
+        }),
+        include_str!("goldens/ddns-custom.sh"),
+    );
+}
+
+#[test]
+fn ipv6_wan_matches_1x_golden() {
+    assert_plan_matches_golden(
+        Profile::Ipv6Wan(Ipv6WanProfile::default()),
+        include_str!("goldens/ipv6-wan.sh"),
+    );
+}
+
+#[test]
+fn ipv6_wan_custom_matches_1x_golden() {
+    assert_plan_matches_golden(
+        Profile::Ipv6Wan(Ipv6WanProfile {
+            reqprefix: "56".into(),
+            ula_prefix: "fd12:3456:789a::/64".into(),
+            masq6: false,
+            ..Ipv6WanProfile::default()
+        }),
+        include_str!("goldens/ipv6-wan-custom.sh"),
+    );
+}
+
+#[test]
+fn iot_matches_1x_golden() {
+    assert_plan_matches_golden(
+        Profile::Iot(IotProfile {
+            key: "iotpass123".into(),
+            ..IotProfile::default()
+        }),
+        include_str!("goldens/iot.sh"),
+    );
+}
+
+#[test]
+fn iot_wan_cutoff_matches_1x_golden() {
+    assert_plan_matches_golden(
+        Profile::Iot(IotProfile {
+            key: "k2".into(),
+            ssid: "Sensors".into(),
+            band: "5ghz".into(),
+            subnet: "10.90.0.1/24".into(),
+            wan_access: false,
+            ..IotProfile::default()
+        }),
+        include_str!("goldens/iot-wan-cutoff.sh"),
     );
 }
 
@@ -273,9 +407,13 @@ fn adguard_matches_1x_golden() {
 
 #[test]
 fn mesh11sd_matches_1x_golden() {
+    // The pure-default preset needs a key: encryption=1 is a SAE gate
+    // (mesh11sd drops keys under 8 characters, leaving a gate that
+    // cannot come up).
     assert_plan_matches_golden(
         Profile::Mesh11sd(Mesh11sdProfile {
             mesh_id: "testmesh".into(),
+            key: "meshpass123".into(),
             ..Mesh11sdProfile::default()
         }),
         include_str!("goldens/mesh11sd.sh"),
@@ -409,6 +547,298 @@ fn mptcp_bonding_matches_1x_golden() {
 }
 
 #[test]
+fn ap_nostr_id_matches_1x_golden() {
+    assert_plan_matches_golden(
+        Profile::ApNostrId(ApNostrIdProfile {
+            npub: "npub1qqv9p7wq3zq5x2swp3jv4tdd6syr8whs".into(),
+            nsec: "nsec1qqv9p7wq3zq5x2swp3jv4tdd6syr8whs".into(),
+        }),
+        include_str!("goldens/ap-nostr-id.sh"),
+    );
+}
+
+#[test]
+fn radius_nas_wpa2_only_validation() {
+    let mut profile = RadiusNasProfile {
+        auth_server: "radius.example.com".into(),
+        auth_secret: "GOLDENplaceholder0123456789abc".into(),
+        ..RadiusNasProfile::default()
+    };
+    assert_eq!(profile.effective_encryption(), "wpa2+ccmp");
+    assert!(profile.validate().is_ok());
+    profile.encryption = "wpa2+ccmp".into();
+    assert!(profile.validate().is_ok());
+    for mode in [
+        "wpa3",
+        "wpa3+ccmp",
+        "wpa3-ccmp",
+        "wpa3-mixed+ccmp",
+        "wpa2-mixed+ccmp",
+        "none",
+        "psk2",
+    ] {
+        profile.encryption = mode.into();
+        assert!(profile.validate().is_err(), "must reject {mode}");
+    }
+}
+
+#[test]
+fn radius_nas_matches_1x_golden() {
+    assert_plan_matches_golden(
+        Profile::RadiusNas(RadiusNasProfile {
+            auth_server: "radius.example.com".into(),
+            auth_port: "1812".into(),
+            auth_secret: "GOLDENplaceholder0123456789abc".into(),
+            acct_server: "radius.example.com".into(),
+            acct_port: "1813".into(),
+            acct_secret: "GOLDENplaceholder0123456789abc".into(),
+            encryption: String::new(),
+            nas_identifier: String::new(),
+        }),
+        include_str!("goldens/radius-nas.sh"),
+    );
+}
+
+#[test]
+fn tollgate_matches_1x_golden() {
+    assert_plan_matches_golden(
+        Profile::Tollgate(TollgateProfile {
+            gateway_name: "net4sats".into(),
+            gateway_domain: "net4sats.lan".into(),
+            allow_lan_ssh: true,
+            mint_url: "https://mint.example.com".into(),
+            lightning_address: "user@domain.com".into(),
+            price_per_minute: 5,
+            upstream_usd_per_gb: "0.83".into(),
+            markup: "2.0".into(),
+            fx_sats_per_usd: 2500,
+            ..TollgateProfile::default()
+        }),
+        include_str!("goldens/tollgate.sh"),
+    );
+}
+
+#[test]
+fn tollgate_security_matches_1x_golden() {
+    assert_plan_matches_golden(
+        Profile::TollgateSecurity(TollgateSecurityProfile),
+        include_str!("goldens/tollgate-security.sh"),
+    );
+}
+
+/// A shared secret is pasted into a single-quoted shell string, so a quote in it
+/// closes the value and the remainder runs as shell on the router.
+///
+/// The Python builder rejects such input (`radius_nas.py:82`). The Rust planner
+/// carries the same charset gate (`profiles.rs:1312`) but had no test proving it,
+/// so a refactor could drop it silently — the golden only exercises happy-path
+/// values, which never contain a quote.
+///
+/// This pins the rejection on the Rust side, so the two implementations agree on
+/// the failure case as well as the success case.
+#[test]
+fn radius_nas_rejects_shell_unsafe_secret() {
+    let bad = RadiusNasProfile {
+        auth_server: "radius.example.com".into(),
+        auth_port: "1812".into(),
+        auth_secret: "abc';touch /tmp/pwned;#".into(),
+        acct_server: "radius.example.com".into(),
+        acct_port: "1813".into(),
+        acct_secret: "GOLDENplaceholder0123456789abc".into(),
+        encryption: String::new(),
+        nas_identifier: String::new(),
+    };
+    let err = bad
+        .validate()
+        .expect_err("a secret containing a quote must be rejected, not escaped");
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("unsafe in a shell string"),
+        "rejection must say why; got: {msg}"
+    );
+}
+
+/// generate_site.py renders every flow with `{{name}}` tokens and substitutes
+/// them in the browser, so the preview path has to accept a whole-value
+/// placeholder on this side too -- otherwise the site bundle renders a script
+/// the CLI would refuse. Only whole: an embedded token still fails the gate.
+#[test]
+fn radius_nas_whole_value_placeholders_are_accepted_like_1x() {
+    let preview = RadiusNasProfile {
+        auth_server: "{{auth_server}}".into(),
+        auth_secret: "{{auth_secret}}".into(),
+        acct_server: "{{acct_server}}".into(),
+        acct_secret: "{{acct_secret}}".into(),
+        nas_identifier: "{{nas_identifier}}".into(),
+        ..RadiusNasProfile::default()
+    };
+    assert!(preview.validate().is_ok(), "{:?}", preview.validate());
+    for embedded in ["{{x}};reboot", "a'{{x}}", "{{x}}y", "{{}}"] {
+        let bad = RadiusNasProfile {
+            auth_server: embedded.into(),
+            acct_secret: embedded.into(),
+            nas_identifier: embedded.into(),
+            ..preview.clone()
+        };
+        assert!(bad.validate().is_err(), "must reject {embedded}");
+    }
+}
+
+/// 1.x `_SECRET_RE` is `{8,128}`; pin the same bounds so the two sides accept
+/// the same secrets (the 1.x test file bounds them, this side did not).
+#[test]
+fn radius_nas_secret_length_is_bounded_like_1x() {
+    let with = |secret: String| RadiusNasProfile {
+        auth_server: "radius.example.com".into(),
+        auth_secret: secret,
+        ..RadiusNasProfile::default()
+    };
+    assert!(with("abcdefgh".into()).validate().is_ok());
+    assert!(
+        with("abcdefg".into()).validate().is_err(),
+        "below the 1.x minimum"
+    );
+    assert!(with("a".repeat(128)).validate().is_ok());
+    assert!(
+        with("a".repeat(129)).validate().is_err(),
+        "above the 1.x maximum"
+    );
+}
+
+/// The verification must not pass on a device with no AP-mode wifi-iface:
+/// `for` over an empty list succeeds, so the check counts and prints its
+/// sentinel only after verifying at least one section. (The shell behaviour is
+/// exercised by tests/test_radius_nas_input_gates.py against a fake uci.)
+#[test]
+fn radius_nas_verification_fails_on_zero_ap_sections() {
+    let profile = Profile::RadiusNas(RadiusNasProfile {
+        auth_server: "radius.example.com".into(),
+        auth_secret: "GOLDENplaceholder0123456789abc".into(),
+        ..RadiusNasProfile::default()
+    });
+    let model = model_with_capabilities(profile.requires().first().map(|cap| vec![(*cap).into()]));
+    let plan = plan_profile(&DeviceState::OpenWrt, &model, &profile).expect("plan must build");
+    let check = &plan.verification[0];
+    assert_eq!(check.expect_contains, "yes");
+    assert!(
+        check
+            .command
+            .contains("_n=$((_n+1)); done; [ \"$_n\" -gt 0 ] && echo yes"),
+        "verification must gate its sentinel on a non-zero AP count; got: {}",
+        check.command
+    );
+}
+
+#[test]
+fn vpn_openvpn_matches_1x_golden() {
+    assert_plan_matches_golden(
+        Profile::VpnOpenvpn(VpnOpenvpnProfile {
+            ovpn_config: "client\nremote vpn.example.com 1194\nproto udp\nauth-user-pass".into(),
+            username: "svcuser".into(),
+            password: "svcpass".into(),
+            ..VpnOpenvpnProfile::default()
+        }),
+        include_str!("goldens/vpn-openvpn.sh"),
+    );
+}
+
+#[test]
+fn vpn_ivpn_matches_1x_golden() {
+    assert_plan_matches_golden(
+        Profile::VpnIvpn(VpnIvpnProfile {
+            account_id: "ivpn-abc123".into(),
+            upstream_gateway: "192.168.8.1".into(),
+            ..VpnIvpnProfile::default()
+        }),
+        include_str!("goldens/vpn-ivpn.sh"),
+    );
+}
+
+#[test]
+fn vpn_mullvad_matches_1x_golden() {
+    assert_plan_matches_golden(
+        Profile::VpnMullvad(VpnMullvadProfile {
+            account_token: "a1b2c3d4e5f6".into(),
+            upstream_gateway: "192.168.8.1".into(),
+            ..VpnMullvadProfile::default()
+        }),
+        include_str!("goldens/vpn-mullvad.sh"),
+    );
+}
+
+#[test]
+fn vpn_nordvpn_ikev2_matches_1x_golden() {
+    assert_plan_matches_golden(
+        Profile::VpnNordvpnIke2(VpnNordvpnIke2Profile {
+            username: "svcuser".into(),
+            password: "svcpass".into(),
+            station: "193.29.107.10".into(),
+            hostname: "de500.nordvpn.com".into(),
+            ..VpnNordvpnIke2Profile::default()
+        }),
+        include_str!("goldens/vpn-nordvpn-ikev2.sh"),
+    );
+}
+
+#[test]
+fn configurationwizzard_matches_1x_golden() {
+    assert_plan_matches_golden(
+        Profile::ConfigurationWizzard(ConfigurationWizzardProfile),
+        include_str!("goldens/configurationwizzard.sh"),
+    );
+}
+
+#[test]
+fn fips_bluetooth_rfcomm_matches_1x_golden() {
+    assert_plan_matches_golden(
+        Profile::FipsBluetoothRfcomm(FipsBluetoothRfcommProfile::default()),
+        include_str!("goldens/fips-bluetooth-rfcomm.sh"),
+    );
+}
+
+#[test]
+fn openperf_client_matches_1x_golden() {
+    assert_plan_matches_golden(
+        Profile::OpenPerfClient(OpenPerfClientProfile::default()),
+        include_str!("goldens/openperf-client.sh"),
+    );
+}
+
+#[test]
+fn openperf_server_matches_1x_golden() {
+    assert_plan_matches_golden(
+        Profile::OpenPerfServer(OpenPerfServerProfile::default()),
+        include_str!("goldens/openperf-server.sh"),
+    );
+}
+
+#[test]
+fn vpn_node_matches_1x_golden() {
+    assert_plan_matches_golden(
+        Profile::VpnNode(VpnNodeProfile {
+            nsec: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+            endpoint_host: "vpn.example.com".into(),
+            ..VpnNodeProfile::default()
+        }),
+        include_str!("goldens/vpn-node.sh"),
+    );
+}
+
+#[test]
+fn vpn_surfshark_matches_1x_golden() {
+    assert_plan_matches_golden(
+        Profile::VpnSurfshark(VpnSurfsharkProfile {
+            username: "svcuser".into(),
+            password: "svcpass".into(),
+            country: "Germany".into(),
+            upstream_gateway: "192.168.8.1".into(),
+            ..VpnSurfsharkProfile::default()
+        }),
+        include_str!("goldens/vpn-surfshark.sh"),
+    );
+}
+
+#[test]
 fn vpn_pia_openvpn_matches_1x_golden() {
     assert_plan_matches_golden(
         Profile::VpnPiaOpenvpn(VpnPiaOpenvpnProfile {
@@ -481,4 +911,31 @@ fn sqm_and_doh_renders_unchanged_shape() {
     assert!(script.contains(
         "uci set https-dns-proxy.main.resolver_url='https://cloudflare-dns.com/dns-query'"
     ));
+}
+
+/// Pin the harness fix directly.
+///
+/// `assert_plan_matches_golden` used to forward only `profile.requires().first()`
+/// as the model's capability. No profile in this tree requires more than one, so
+/// the golden sweep cannot catch a regression here - the mutation survives it.
+/// This test therefore exercises the helper with a genuinely multi-capability
+/// list, which is the only construction that fails if the helper reverts to
+/// forwarding a single tag.
+#[test]
+fn harness_forwards_every_capability_it_is_given() {
+    let wanted = vec!["ethernet".to_string(), "wifi".to_string()];
+    let model = model_with_capabilities(Some(wanted.clone()));
+    let declared = model.capabilities.as_deref().unwrap_or(&[]);
+
+    assert_eq!(
+        declared.len(),
+        wanted.len(),
+        "helper dropped capabilities: got {declared:?}, wanted {wanted:?}"
+    );
+    for cap in &wanted {
+        assert!(
+            declared.iter().any(|c| c == cap),
+            "helper lost capability {cap:?}; got {declared:?}"
+        );
+    }
 }
